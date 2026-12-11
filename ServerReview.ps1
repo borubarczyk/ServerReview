@@ -469,7 +469,7 @@ $Collector = {
     $appPat = [ordered]@{ '^(MSSQLSERVER)$' = 'SQL'; '^MSSQL\$([^#]+)$' = 'SQL'; '^SQLSERVERAGENT$' = 'SQLAgent'; '^SQLAgent\$([^#]+)$' = 'SQLAgent'; '^(?:SQLServerReportingServices|ReportServer)$' = 'SSRS'; '^ReportServer\$(.+)$' = 'SSRS'
         '^PowerBIReportServer$' = 'PBIRS'; '^MSSQLServerOLAPService$' = 'SSAS'; '^MSOLAP\$(.+)$' = 'SSAS'; '^MsDtsServer(\d*)$' = 'SSIS'; '^(?:MSExchangeIS|MSExchangeTransport)$' = 'Exchange'; '^SPTimerV4$' = 'SharePoint'
         '^VeeamBackupSvc$' = 'VeeamBR'; '^VeeamEndpointBackupSvc$' = 'VeeamAgent'; '^SMS_EXECUTIVE$' = 'ConfigMgr'; '^OMSDK$' = 'SCOM'; '^OracleService(.+)$' = 'Oracle'; '^MySQL(\d*)$' = 'MySQL'; '^MariaDB(\d*)$' = 'MariaDB'
-        '^postgresql(?:-x64)?-?(\d*)' = 'PostgreSQL'; '^MongoDB$' = 'MongoDB'; '^Apache(\d[\d.]*)?$' = 'Apache'; '^Tomcat(\d+)$' = 'Tomcat'; '^nginx$' = 'nginx'; '^docker$' = 'Docker'
+        '^postgresql(?:-x64)?-?(\d+(?:\.\d+)?)?' = 'PostgreSQL'; '^MongoDB$' = 'MongoDB'; '^Apache(\d[\d.]*)?$' = 'Apache'; '^Tomcat(\d+)$' = 'Tomcat'; '^nginx$' = 'nginx'; '^docker$' = 'Docker'
         '^BrokerAgent$' = 'CitrixVDA'; '^CitrixBrokerService$' = 'CitrixDDC'; '^Zabbix Agent(?: 2)?$' = 'Zabbix'; '^ADSync$' = 'EntraConnect' }
     $sys.AppServices = [string[]]@()
     try {
@@ -5460,7 +5460,7 @@ function Update-VmIndex {
     foreach ($it in @($script:Servers)) {
         $d = $script:Data[$it.Name]
         if (-not $d -or $d.Offline -or -not $d.PSObject.Properties['System'] -or -not $d.System -or -not $d.System.ComputerName) { continue }
-        $cnm = "$($d.System.ComputerName)".ToUpperInvariant()
+        $cnm = "$($d.System.ComputerName)|$($d.System.Domain)".ToUpperInvariant()   # z domeną: DC01 w dwóch domenach lasu to dwa różne serwery
         if ($byComp.ContainsKey($cnm)) { & $addX $it.Name 'Info' "Nazwa $($it.Name) wskazuje na ten sam serwer co $($byComp[$cnm]) (alias, nazwa klastra albo adres IP) – usuń duplikat z listy" 'System' '' 'System' }
         else { $byComp[$cnm] = $it.Name }
     }
@@ -9335,19 +9335,24 @@ function Test-DataSection($D, [string]$Key) {
 }
 function Get-SnapshotSections([string]$Path, [string[]]$Keys) {
     # Wybrane sekcje tablicowe migawki bez parsowania całego pliku (płaskie wiersze bez nawiasów klamrowych w tekstach – jak Get-SnapshotSummary);
-    # wiersz z nawiasem klamrowym w tekście (np. nazwa maszyny) – cała migawka
+    # wiersz z nawiasem klamrowym w tekście (np. nazwa maszyny z „{” albo „}]”) – cała migawka. Unavailable: sekcje z $Keys pominięte, niezebrane
+    # (tablice Skipped/Failed najwyższego poziomu – za wszystkimi sekcjami, więc ostatnie wystąpienie) albo nieobecne (starsza wersja programu)
     $t = Read-SnapshotText $Path
-    $h = @{}
+    $h = @{}; $na = [System.Collections.Generic.List[string]]::new()
+    foreach ($n in 'Skipped', 'Failed') { $m = [regex]::Match($t, '"' + $n + '":\[([^\]]*)\]', [Text.RegularExpressions.RegexOptions]::RightToLeft); if ($m.Success) { foreach ($v in [regex]::Matches($m.Groups[1].Value, '"([^"]*)"')) { $na.Add($v.Groups[1].Value) } } }
+    $full = $false
     foreach ($k in $Keys) {
-        if (-not $t.Contains('"' + $k + '":')) { $h[$k] = @(); continue }
+        if (-not $t.Contains('"' + $k + '":')) { $h[$k] = @(); $na.Add($k); continue }
         $m = [regex]::Match($t, '"' + $k + '":(\[(?:\{[^{}]*\},?)*\])')
-        if (-not $m.Success) {
-            $o = ConvertFrom-ServerJson $t $script:ArrayKeys
-            foreach ($x in $Keys) { $h[$x] = @(foreach ($r in @($o.PSObject.Properties[$x].Value)) { if ($r) { $r } }) }
-            return $h
-        }
-        $h[$k] = @(($m.Groups[1].Value | ConvertFrom-Json) | Where-Object { $_ })
+        if (-not $m.Success) { $full = $true; break }
+        try { $h[$k] = @(($m.Groups[1].Value | ConvertFrom-Json) | Where-Object { $_ }) } catch { $full = $true; break }
     }
+    if ($full) {
+        $o = ConvertFrom-ServerJson $t $script:ArrayKeys
+        $na.Clear(); foreach ($n in 'Skipped', 'Failed') { foreach ($v in @($o.PSObject.Properties[$n].Value)) { if ($v) { $na.Add("$v") } } }
+        foreach ($x in $Keys) { $h[$x] = @(foreach ($r in @($o.PSObject.Properties[$x].Value)) { if ($r) { $r } }); if (@($o._Present) -notcontains $x) { $na.Add($x) } }
+    }
+    $h.Unavailable = [string[]]@($Keys | Where-Object { $na.Contains($_) })
     $h
 }
 function Get-ServerRoles($D) {
@@ -9363,21 +9368,26 @@ function Get-ServerRoles($D) {
     if ($s.IsHyperV) { [void]$keys.Add('Hyper-V') }
     $ar = @(if (Test-DataSection $D 'AppRoles') { foreach ($r in $D.AppRoles) { if ($r) { $r } } })
     $cnt = { param($Role, $Like) $n = 0; foreach ($r in $ar) { if ("$($r.Role)" -eq $Role -and "$($r.Check)" -like $Like -and "$($r.Check)" -notlike '* – certyfikat *') { $n++ } }; $n }
-    # serwer plików: udziały poza systemowymi i ukrytymi ($) – usługa roli Serwer plików bywa instalowana przy pierwszym udostępnieniu folderu
+    # serwer plików: udziały poza systemowymi (także WSUS i Configuration Manager), ukrytymi ($) i drukarkami (MSFT_SmbShare zwraca też kolejki wydruku,
+    # ścieżka „<drukarka>,LocalsplOnly”) – usługa roli Serwer plików bywa instalowana przy pierwszym udostępnieniu folderu
     $shares = $null
-    if (Test-DataSection $D 'Shares') { $shares = 0; foreach ($r in $D.Shares) { if ($r -and "$($r.Name)" -notmatch '\$$|^(NETLOGON|SYSVOL|CertEnroll|REMINST|WsusContent|UpdateServicesPackages)$') { $shares++ } } }
+    if (Test-DataSection $D 'Shares') { $shares = 0; foreach ($r in $D.Shares) { if ($r -and "$($r.Name)" -notmatch '\$$|^(NETLOGON|SYSVOL|CertEnroll|REMINST|WsusContent|UpdateServicesPackages|WSUSTemp|SMS_SITE|SMS_[A-Z0-9]{3})$' -and "$($r.Path)" -notmatch ',LocalsplOnly$') { $shares++ } } }
     if ($keys.Remove('FS?')) { if ($shares) { [void]$keys.Add('FS-FileServer') } }
     elseif ($null -ne $shares -and -not $shares) { [void]$keys.Remove('FS-FileServer') }
-    # aplikacje z usług: klucz → instancja → stan (kilka usług jednej aplikacji, np. Exchange – działająca wygrywa)
+    # aplikacje z usług: klucz → instancja → stan (kilka usług jednej aplikacji, np. Exchange – działająca wygrywa, wyłączona przegrywa). Instancja z usługą
+    # wyłączoną (typ uruchomienia Wyłączony) to oprogramowanie zainstalowane, ale nieużywane – nie jest rolą serwera (także w liczbie instancji SQL)
     $apps = @{}
     foreach ($e in @($s.PSObject.Properties['AppServices'].Value)) {
         if (-not $e) { continue }
         $k, $i, $st = "$e" -split '\|', 3
         if (-not $script:RoleCatalog.Contains("svc:$k")) { continue }
         if (-not $apps.ContainsKey($k)) { $apps[$k] = [ordered]@{} }
-        if ("$($apps[$k]["$i"])" -ne 'Running') { $apps[$k]["$i"] = "$st" }
+        $cur = $apps[$k]["$i"]
+        if ($null -eq $cur -or ($cur -ne 'Running' -and ($st -eq 'Running' -or $cur -eq 'Disabled'))) { $apps[$k]["$i"] = "$st" }
     }
-    $sqlRows = @(foreach ($r in $ar) { if ("$($r.Role)" -eq 'SQL Server' -and "$($r.Check)" -like '* – wersja') { $r } })
+    $off = @{}
+    foreach ($k in @($apps.Keys)) { foreach ($i in @($apps[$k].Keys)) { if ($apps[$k][$i] -eq 'Disabled') { $apps[$k].Remove($i); $off["$k|$i"] = 1 } }; if (-not $apps[$k].Count) { $apps.Remove($k) } }
+    $sqlRows = @(foreach ($r in $ar) { if ("$($r.Role)" -eq 'SQL Server' -and "$($r.Check)" -like '* – wersja' -and -not $off.ContainsKey('SQL|' + ("$($r.Check)" -replace '^SQL \(domyślna\) – wersja$', 'MSSQLSERVER' -replace '^SQL\\(.*) – wersja$', '$1'))) { $r } })
     if ($sqlRows.Count -and -not $apps.ContainsKey('SQL')) { $apps['SQL'] = [ordered]@{}; foreach ($r in $sqlRows) { $apps['SQL']["$($r.Check)"] = '' } }   # migawka sprzed pola AppServices
     # tylko klucze serwera (z katalogu, bez ról nadrzędnych przy obecnej usłudze roli), w kolejności katalogu; ::new() zamiast New-Object – kilkaset serwerów
     $ix = Get-RoleCatalogIdx
@@ -9416,10 +9426,9 @@ function Get-ServerRoles($D) {
             $a = $apps[$ak]
             $inst = @(foreach ($i in $a.Keys) { if ($i -and $ak -ne 'SQL') { if ($ak -eq 'SSIS' -and $script:SsisVersions.ContainsKey($i)) { $script:SsisVersions[$i] } elseif ($ak -eq 'MySQL' -and $i -match '^(\d)(\d)$') { "$($Matches[1]).$($Matches[2])" } else { $i } } })
             if ($inst.Count) { $det.Add(($inst -join ', ')) }
-            # stan usług: wszystkie zatrzymane (wyłączone) albo zatrzymane tylko niektóre instancje
+            # stan usług: wszystkie zatrzymane albo zatrzymane tylko niektóre instancje (wyłączone pominięte wyżej)
             $stop = @(foreach ($i in $a.Keys) { if ($a[$i] -and $a[$i] -ne 'Running') { $i } })
-            $dis = @(foreach ($i in $stop) { if ($a[$i] -eq 'Disabled') { $i } })
-            if ($stop.Count -and $stop.Count -eq $a.Count) { $det.Add($(if ($dis.Count -eq $stop.Count) { 'usługa wyłączona' } else { 'usługa zatrzymana' })) }
+            if ($stop.Count -and $stop.Count -eq $a.Count) { $det.Add('usługa zatrzymana') }
             elseif ($stop.Count) { $det.Add("zatrzymane: $($stop -join ', ')") }
         }
         $items.Add([pscustomobject]@{ Key = $ck; Name = $pp[1]; Cat = $pp[0]; Label = $label; Detail = ($det -join ', ') })
@@ -9430,7 +9439,7 @@ function Get-ServerRoles($D) {
 function Get-InfraVmState([string]$State) { switch ($State) { 'Running' { 'działa' } 'Off' { 'wyłączona' } 'Saved' { 'zapisana (Saved)' } 'Paused' { 'wstrzymana' } default { Get-VmStateText $State } } }
 function Get-InfraCapacity($HostList) {
     # Sumy przydziału zasobów hostów z listą maszyn (każda maszyna raz; repliki poza liczbą maszyn, vCPU i RAM – jak w liczniku hosta – ale ich dyski zajmują miejsce)
-    $c = @{ Hosts = 0; Vms = 0; Run = 0; Rep = 0; Linux = 0; VcpuRun = 0; VcpuAll = 0; Threads = 0; RamHost = 0.0; RamAsg = 0.0; RamStart = 0.0; RamMax = 0.0; DiskUsed = 0.0; DiskMax = 0.0; DiskCnt = 0; DiskUnk = 0 }
+    $c = @{ Hosts = 0; Vms = 0; Run = 0; Rep = 0; Linux = 0; VcpuRun = 0; VcpuAll = 0; Threads = 0; RamHost = 0.0; RamAsg = 0.0; RamStart = 0.0; RamMax = 0.0; DiskUsed = 0.0; DiskMax = 0.0; DiskCnt = 0; DiskUnk = 0; DiskNA = 0 }
     foreach ($hr in $HostList) {
         if ($hr.NoList) { continue }
         $s = $hr.S
@@ -9438,7 +9447,7 @@ function Get-InfraCapacity($HostList) {
         $c.Hosts++; $c.Threads += $thr; $c.RamHost += [double]$s.RamGB
         foreach ($e in $hr.Vms) {
             $r = $e.Row
-            $c.DiskUsed += [double]$r.DisksGB; $c.DiskMax += $e.DiskMax; $c.DiskCnt += $e.DiskCnt; $c.DiskUnk += $e.DiskUnk
+            $c.DiskUsed += [double]$r.DisksGB; $c.DiskMax += $e.DiskMax; $c.DiskCnt += $e.DiskCnt; $c.DiskUnk += $e.DiskUnk; if ($e.DiskNA) { $c.DiskNA++ }
             if ($e.Replica) { $c.Rep++; continue }
             $c.Vms++; if ($e.Linux) { $c.Linux++ }
             $c.VcpuAll += [int]$r.CPU
@@ -9450,13 +9459,17 @@ function Get-InfraCapacity($HostList) {
     }
     $c
 }
+function Get-InfraDiskCount($C) {
+    # liczba dysków VM; maszyny hosta z pominiętą albo niezebraną sekcją dysków (VMStorage) mają liczbę nieznaną, nie 0
+    if (-not $C.DiskNA) { "$($C.DiskCnt)" } elseif (-not $C.DiskCnt) { 'liczba dysków nieznana' } else { "$($C.DiskCnt) (liczba dysków nieznana dla $(Get-PlCount $C.DiskNA 'maszyny' 'maszyn' 'maszyn'))" }
+}
 function Get-InfraData {
     # Dane raportu: serwery (rodzaj, miejsce, role), hosty z maszynami – w klastrze bez powtórzeń maszyny zgłoszonej przez kilka węzłów (skany węzłów
     # z różnych chwil, migracja między nimi) – role zbiorczo i uwagi o niedostępnych danych
     if (-not $script:VmIndex) { Update-VmIndex }
     $gm = Get-GuestMaps
     $notes = [System.Collections.Generic.List[string]]::new()
-    $srv = [ordered]@{}
+    $srv = [ordered]@{}; $byComp = @{}
     foreach ($it in @($script:Servers)) {
         $d = $script:Data[$it.Name]
         $s = Get-DataSystem $d
@@ -9471,24 +9484,35 @@ function Get-InfraData {
         if ($st -eq 'offline') { $dg = $d.PSObject.Properties['Diag'].Value; $why = if ($dg) { (@((Get-DiagClassText "$($dg.Class)"), "$($dg.Cause)") | Where-Object { $_ }) -join ': ' } else { Get-ShortText "$($d.Error)" 160 } }
         elseif ($st -eq 'skipped') { $why = "$($d.Unsupported)" }
         $ro = Get-ServerRoles $d
+        # ta sama maszyna pod kolejną nazwą z listy (alias DNS, nazwa klastra, adres IP – jak w uwagach przeglądu; nazwa razem z domeną): w zestawieniu raz, pod pierwszą nazwą
+        $alias = ''
+        if ($st -eq 'ok' -and $d.PSObject.Properties['System'] -and $d.System -and $d.System.ComputerName) { $cn = "$($d.System.ComputerName)|$($d.System.Domain)".ToUpperInvariant(); if ($byComp.ContainsKey($cn)) { $alias = $byComp[$cn] } else { $byComp[$cn] = $it.Name } }
+        if ($alias) { $notes.Add("Nazwa $($it.Display) wskazuje na ten sam serwer co $($srv[$alias].Display) (alias, nazwa klastra albo adres IP) – w zestawieniu hostów, ról i serwerów liczony raz, jako $($srv[$alias].Display).") }
         $srv[$it.Name] = [pscustomobject]@{ Key = $it.Name; Display = $it.Display; Status = $st; At = $at; S = $s; D = $d; Kind = $kind; HostName = $hn; Place = $place; Hv = $hv
-            Roles = $ro.Items; Derived = $ro.Derived; AppsKnown = $ro.AppsKnown; RoleText = $ro.Text; Vm = $vm; VmE = $null; InHost = [bool]$vm; Why = $why }
+            Roles = $ro.Items; Derived = $ro.Derived; AppsKnown = $ro.AppsKnown; RoleText = $ro.Text; Vm = $vm; VmE = $null; InHost = [bool]$vm; Why = $why; Alias = $alias }
     }
     # Hosty: maszyny z bieżących danych, a host bez połączenia – z ostatniej udanej migawki; dyski VM według nazwy maszyny
     $hostList = [System.Collections.Generic.List[object]]::new()
     $entries = [System.Collections.Generic.List[object]]::new()
     foreach ($r in $srv.Values) {
-        if ($r.Kind -ne 'host') { continue }
-        $hr = [pscustomobject]@{ Key = $r.Key; Display = $r.Display; Rec = $r; S = $r.S; Cluster = "$($r.S.PSObject.Properties['HvCluster'].Value)"; At = $r.At; Stale = $false; NoList = ''; Vms = ([System.Collections.Generic.List[object]]::new()) }
+        if ($r.Kind -ne 'host' -or $r.Alias) { continue }
+        $hr = [pscustomobject]@{ Key = $r.Key; Display = $r.Display; Rec = $r; S = $r.S; Cluster = "$($r.S.PSObject.Properties['HvCluster'].Value)"; At = $r.At; Stale = $false; NoList = ''; DiskNA = $false
+            Moved = ([System.Collections.Generic.List[string]]::new()); Vms = ([System.Collections.Generic.List[object]]::new()) }
         $rows = @(); $stor = @()
+        # sekcja Hyper-V pominięta albo niezebrana (w bieżącym skanie albo w ostatniej udanej migawce hosta bez połączenia) – brak listy, host poza sumami;
+        # pominięta sekcja dysków (VMStorage) – liczba dysków maszyn nieznana
         if ($r.Status -eq 'ok') {
-            if (Test-DataSection $r.D 'HyperV') { $rows = @($r.D.HyperV); $stor = @($r.D.VMStorage) }
+            if (Test-DataSection $r.D 'HyperV') { $rows = @($r.D.HyperV); $stor = @($r.D.VMStorage); $hr.DiskNA = -not (Test-DataSection $r.D 'VMStorage') }
             else { $hr.NoList = 'lista maszyn niedostępna – w skanie hosta sekcja Hyper-V: maszyny była pominięta albo nie udało się jej zebrać' }
         } else {
             $p = Get-LastOnlineSnapshot $r.Key
             if (-not $p) { $hr.NoList = 'host bez połączenia i bez udanej migawki – lista maszyn nieznana' }
             else {
-                try { $x = Get-SnapshotSections $p @('HyperV', 'VMStorage'); $rows = @($x.HyperV); $stor = @($x.VMStorage); $hr.Stale = $true; $hr.At = ([IO.File]::GetLastWriteTime($p)).ToString('yyyy-MM-dd HH:mm') }
+                try {
+                    $x = Get-SnapshotSections $p @('HyperV', 'VMStorage'); $at = ([IO.File]::GetLastWriteTime($p)).ToString('yyyy-MM-dd HH:mm')
+                    if ($x.Unavailable -contains 'HyperV') { $hr.NoList = "lista maszyn niedostępna – w ostatniej udanej migawce hosta ($at) sekcja Hyper-V: maszyny była pominięta albo nie udało się jej zebrać" }
+                    else { $rows = @($x.HyperV); $stor = @($x.VMStorage); $hr.DiskNA = $x.Unavailable -contains 'VMStorage'; $hr.Stale = $true; $hr.At = $at }
+                }
                 catch { $hr.NoList = "nie udało się odczytać ostatniej migawki hosta: $($_.Exception.Message)" }
             }
         }
@@ -9501,7 +9525,7 @@ function Get-InfraData {
             if ($vd) { foreach ($v in $vd) { $cnt++; if ("$($v.MaxGB)" -ne '') { $mx += [double]$v.MaxGB } else { $unk++ } } }
             $entries.Add([pscustomobject]@{ Row = $row; Host = $hr; At = $hr.At; Stale = $hr.Stale; Id = "$($row.PSObject.Properties['Id'].Value)"
                 Replica = ("$($row.PSObject.Properties['ReplicationMode'].Value)" -match 'Replica'); Linux = ("$($row.PSObject.Properties['Linux'].Value)" -eq 'Tak'); Running = ("$($row.State)" -like 'Running*')
-                DiskCnt = $cnt; DiskMax = $mx; DiskUnk = $unk; Srv = $null; Notes = ([System.Collections.Generic.List[string]]::new()) })
+                DiskCnt = $cnt; DiskMax = $mx; DiskUnk = $unk; DiskNA = $hr.DiskNA; Srv = $null; Notes = ([System.Collections.Generic.List[string]]::new()) })
         }
         $hostList.Add($hr)
     }
@@ -9514,18 +9538,29 @@ function Get-InfraData {
         $groups[$k].Add($e)
     }
     $dups = 0
+    $kept = [System.Collections.Generic.List[object]]::new()
     foreach ($g in $groups.Values) {
         $best = $g[0]
         foreach ($o in $g) { if ((-not $o.Stale -and $best.Stale) -or ($o.Stale -eq $best.Stale -and ("$($o.At)" -gt "$($best.At)" -or ("$($o.At)" -eq "$($best.At)" -and $o.Running -and -not $best.Running)))) { $best = $o } }
         foreach ($o in $g) { if (-not [object]::ReferenceEquals($o, $best)) { $best.Notes.Add("zgłoszona też przez $($o.Host.Display) (dane z $($o.At)) – liczona raz"); $dups++ } }
-        $best.Host.Vms.Add($best)
+        $kept.Add($best)
+    }
+    # Maszyna z migawki hosta bez połączenia, która jest w bieżących danych innego hosta (spoza klastra hosta albo host autonomiczny: przeniesiona
+    # po awarii hosta, przełączenie repliki) – liczona raz, z bieżących danych
+    $live = @{}
+    foreach ($e in $kept) { if (-not $e.Stale -and -not $e.Replica -and $e.Id -and -not $live.ContainsKey($e.Id)) { $live[$e.Id] = $e } }
+    foreach ($e in $kept) {
+        $l = if ($e.Stale -and -not $e.Replica -and $e.Id) { $live[$e.Id] } else { $null }
+        if ($l) { $l.Notes.Add("zgłoszona też przez $($e.Host.Display) (migawka hosta bez połączenia z $($e.At)) – liczona raz"); $e.Host.Moved.Add("$($e.Row.Name) – przeniesiona na $($l.Host.Display)"); continue }
+        $e.Host.Vms.Add($e)
     }
     foreach ($hr in $hostList) {
         foreach ($e in $hr.Vms) {
             if ($e.Replica) { continue }
             $it = Get-ServerByGuest $gm.ByDisplay $e.Row $gm.ByVm $hr.Display
             if (-not $it -or -not $srv.Contains($it.Name)) { continue }
-            $sr = $srv[$it.Name]; $e.Srv = $sr; $sr.InHost = $true
+            $sr = $srv[$it.Name]; if ($sr.Alias) { $sr = $srv[$sr.Alias] }
+            $e.Srv = $sr; $sr.InHost = $true
             # miejsce serwera wg maszyny z zestawienia (po usunięciu powtórzeń; działająca ma pierwszeństwo, np. przed starą kopią na innym hoście)
             if ($sr.Kind -in 'hvvm', 'unknown' -and (-not $sr.VmE -or ($e.Running -and -not $sr.VmE.Running))) { $sr.VmE = $e; $sr.HostName = $hr.Display; $sr.Place = $hr.Display }
         }
@@ -9534,7 +9569,7 @@ function Get-InfraData {
     $clusters = [ordered]@{}
     foreach ($hr in @($hostArr | Sort-Object Cluster, Display)) { if ($hr.Cluster) { if (-not $clusters.Contains($hr.Cluster)) { $clusters[$hr.Cluster] = [System.Collections.Generic.List[object]]::new() }; $clusters[$hr.Cluster].Add($hr) } }
     $roles = [ordered]@{}
-    foreach ($r in $srv.Values) { foreach ($i in $r.Roles) { if (-not $roles.Contains($i.Key)) { $roles[$i.Key] = [System.Collections.Generic.List[object]]::new() }; $roles[$i.Key].Add([pscustomobject]@{ R = $r; I = $i }) } }
+    foreach ($r in $srv.Values) { if ($r.Alias) { continue }; foreach ($i in $r.Roles) { if (-not $roles.Contains($i.Key)) { $roles[$i.Key] = [System.Collections.Generic.List[object]]::new() }; $roles[$i.Key].Add([pscustomobject]@{ R = $r; I = $i }) } }
     # Uwagi o zakresie danych (co jest niedostępne albo pochodzi ze starszych danych)
     $all = @($srv.Values)
     $nDer = @($all | Where-Object { $_.S -and $_.Derived }).Count
@@ -9543,7 +9578,7 @@ function Get-InfraData {
     if ($nApp) { $notes.Add("Aplikacje rozpoznawane po usługach (SQL Server, Exchange, Veeam…) dla $(Get-PlCount $nApp 'serwera' 'serwerów' 'serwerów') pojawią się po najbliższym skanie.") }
     $nOff = @($all | Where-Object { $_.S -and $_.Status -ne 'ok' }).Count
     if ($nOff) { $notes.Add("Serwery bez połączenia ($nOff): role i system z ostatniej udanej migawki, bez szczegółów (instancje SQL, witryny IIS, zakresy DHCP, strefy DNS, udziały).") }
-    foreach ($hr in @($hostArr | Where-Object { $_.Stale })) { $notes.Add("Host $($hr.Display) bez połączenia – maszyny z ostatniego udanego skanu hosta ($($hr.At)); maszyny przeniesione od tego czasu na inne węzły klastra są liczone raz.") }
+    foreach ($hr in @($hostArr | Where-Object { $_.Stale })) { $notes.Add("Host $($hr.Display) bez połączenia – maszyny z ostatniego udanego skanu hosta ($($hr.At)); maszyny przeniesione od tego czasu na inne hosty z listy są liczone raz$(if ($hr.Moved.Count) { ' (' + ($hr.Moved -join '; ') + ')' }).") }
     foreach ($hr in @($hostArr | Where-Object { $_.NoList })) { $notes.Add("Host $($hr.Display): $($hr.NoList) – jego maszyny nie są wliczone do sum.") }
     if ($dups) { $notes.Add("Maszyny zgłoszone przez kilka węzłów klastra (skany węzłów z różnych chwil, migracja w trakcie) liczone raz: $dups.") }
     foreach ($cn in $clusters.Keys) {
@@ -9570,7 +9605,7 @@ function Write-InfraCapacity([System.IO.TextWriter]$W, $C) {
     $p.Add("vCPU wszystkich maszyn: <b>$($C.VcpuAll)</b>")
     if ($C.RamHost) { $p.Add("RAM przydzielony: <b>$(Format-SizeGB $C.RamAsg)</b> z $(Format-SizeGB $C.RamHost) ($([math]::Round($C.RamAsg / $C.RamHost * 100))%)") }
     $p.Add("RAM startowy: <b>$(Format-SizeGB $C.RamStart)</b>$(if ($C.RamMax -gt $C.RamStart) { ", maks. z pamięcią dynamiczną $(Format-SizeGB $C.RamMax)" })")
-    $p.Add("Dyski VM: <b>$($C.DiskCnt)</b>, zajęte $(Format-SizeGB $C.DiskUsed)$(if ($C.DiskMax) { ", maks. $(Format-SizeGB $C.DiskMax)" })$(if ($C.DiskUnk) { " (rozmiar nieznany: $($C.DiskUnk))" })")
+    $p.Add("Dyski VM: <b>$(Get-InfraDiskCount $C)</b>, zajęte $(Format-SizeGB $C.DiskUsed)$(if ($C.DiskMax) { ", maks. $(Format-SizeGB $C.DiskMax)" })$(if ($C.DiskUnk) { " (rozmiar nieznany: $($C.DiskUnk))" })")
     $W.Write('<div class="cap">'); foreach ($t in $p) { $W.Write("<span>$t</span>") }; $W.Write('</div>')
 }
 function Export-InfrastructureReport {
@@ -9611,14 +9646,14 @@ h2.cl{border-top:1px solid var(--line);padding-top:18px}
         $w.Write('<nav><a href="#role">Role i usługi</a><a href="#hosty">Hosty i maszyny wirtualne</a><a href="#poza">Serwery poza Hyper-V</a><a href="#brak">Bez danych i Linux</a></nav>')
         # Kafelki: sumy ze wszystkich hostów z listą maszyn
         $c = Get-InfraCapacity $x.Hosts
-        $outs = @($all | Where-Object { $_.Kind -in 'physical', 'vmware', 'other' })
+        $outs = @($all | Where-Object { $_.Kind -in 'physical', 'vmware', 'other' -and -not $_.Alias })
         $nPhys = @($outs | Where-Object { $_.Kind -eq 'physical' }).Count; $nVmw = @($outs | Where-Object { $_.Kind -eq 'vmware' }).Count
         $tiles = @(
             @('Hosty Hyper-V', "$(@($x.Hosts).Count)", "klastry: $($x.Clusters.Count), hosty autonomiczne: $(@($x.Alone).Count)$(if (@($x.Hosts | Where-Object { $_.Rec.Status -ne 'ok' }).Count) { ", bez połączenia: $(@($x.Hosts | Where-Object { $_.Rec.Status -ne 'ok' }).Count)" })"),
             @('Maszyny wirtualne', "$($c.Run) / $($c.Vms)", "działające / wszystkie$(if ($c.Linux) { ", Linux: $($c.Linux)" })$(if ($c.Rep) { ", repliki: $($c.Rep)" })"),
             @('vCPU : wątki hostów', $(if ($c.Threads) { "$(([math]::Round($c.VcpuRun / $c.Threads, 2)).ToString('0.00', $inv)) : 1" } else { '–' }), "vCPU działających $($c.VcpuRun) / wątki $($c.Threads); wszystkie maszyny: $($c.VcpuAll) vCPU"),
             @('RAM przydzielony', $(if ($c.RamHost) { "$([math]::Round($c.RamAsg / $c.RamHost * 100))%" } else { '–' }), "$(Format-SizeGB $c.RamAsg) z $(Format-SizeGB $c.RamHost) RAM hostów; startowy $(Format-SizeGB $c.RamStart)$(if ($c.RamMax -gt $c.RamStart) { ", maks. $(Format-SizeGB $c.RamMax)" })"),
-            @('Dyski VM', (Format-SizeGB $c.DiskUsed), "zajęte (pliki z checkpointami, także replik)$(if ($c.DiskMax) { ", maks. $(Format-SizeGB $c.DiskMax)" }); dysków: $($c.DiskCnt)"),
+            @('Dyski VM', (Format-SizeGB $c.DiskUsed), "zajęte (pliki z checkpointami, także replik)$(if ($c.DiskMax) { ", maks. $(Format-SizeGB $c.DiskMax)" }); $(if ($c.DiskNA -and -not $c.DiskCnt) { 'liczba dysków nieznana' } else { "dysków: $(Get-InfraDiskCount $c)" })"),
             @('Serwery poza Hyper-V', "$($outs.Count)", "fizyczne: $nPhys, VMware: $nVmw, inne: $($outs.Count - $nPhys - $nVmw)")
         )
         $w.Write('<div class="tiles">')
@@ -9638,14 +9673,14 @@ h2.cl{border-top:1px solid var(--line);padding-top:18px}
         if (@($all | Where-Object { $_.Derived -and $_.S }).Count) { $w.Write('<p class="muted">* role ustalone z nazw wyświetlanych ról Windows (dane sprzed aktualizacji programu) – dokładna lista po najbliższym skanie</p>') }
 
         # Hosty i maszyny: zestawienie hostów, potem klastry (węzły z sumami klastra) i hosty autonomiczne
-        $w.Write("<h2 id=""hosty"">Hosty i maszyny wirtualne <span class=""muted"">($(@($x.Hosts).Count) hostów)</span></h2>")
+        $w.Write("<h2 id=""hosty"">Hosty i maszyny wirtualne <span class=""muted"">($(Get-PlCount (@($x.Hosts).Count) 'host' 'hosty' 'hostów'))</span></h2>")
         $hrow = { param($hr)
             $s = $hr.S; $hc = Get-InfraCapacity @($hr)
             [pscustomobject]@{
                 Host = $hr.Display; Klaster = $hr.Cluster; 'Sprzęt' = (Get-HardwareSummary $hr.Rec.D); 'Maszyny (działa / wszystkie)' = $(if ($hr.NoList) { 'lista niedostępna' } else { "$($hc.Run) / $($hc.Vms)" })
                 'vCPU : wątki' = $(if ($hc.Threads -and -not $hr.NoList) { "$($hc.VcpuRun) : $($hc.Threads) ($(([math]::Round($hc.VcpuRun / $hc.Threads, 2)).ToString('0.00', $inv)) : 1)" } else { '' })
                 'RAM przydzielony' = $(if ($hc.RamHost -and -not $hr.NoList) { "$(Format-SizeGB $hc.RamAsg) z $(Format-SizeGB $hc.RamHost) ($([math]::Round($hc.RamAsg / $hc.RamHost * 100))%)" } else { '' })
-                'Dyski VM' = $(if ($hr.NoList) { '' } else { "$($hc.DiskCnt), zajęte $(Format-SizeGB $hc.DiskUsed)" }); 'Dane z' = "$($hr.At)$(if ($hr.Stale) { ' (host bez połączenia)' })"
+                'Dyski VM' = $(if ($hr.NoList) { '' } else { "$(Get-InfraDiskCount $hc), zajęte $(Format-SizeGB $hc.DiskUsed)" }); 'Dane z' = "$($hr.At)$(if ($hr.Stale) { ' (host bez połączenia)' })"
                 Flag = $(if ($hr.Rec.Status -ne 'ok') { 'muted' } else { '' })
             } }
         $ordered = @(foreach ($cn in $x.Clusters.Keys) { $x.Clusters[$cn] }) + @($x.Alone)
@@ -9655,7 +9690,7 @@ h2.cl{border-top:1px solid var(--line);padding-top:18px}
                 $r = $e.Row; $sr = $e.Srv
                 $dyn = "$($r.DynamicMem)" -eq 'Tak'; $mn = "$($r.PSObject.Properties['MemMinGB'].Value)"; $mx = "$($r.PSObject.Properties['MemMaxGB'].Value)"
                 $ram = if ($dyn) { (@($(if ($e.Running) { "przydzielona $($r.MemGB) GB" }), "startowa $($r.MemStartupGB) GB", $(if ($mn -and $mx) { "dynamiczna $mn–$mx GB" } else { 'dynamiczna' })) | Where-Object { $_ }) -join '; ' } else { "$($r.MemStartupGB) GB (statyczna)" }
-                $dsk = (@($(if ($e.DiskCnt) { Get-PlCount $e.DiskCnt 'dysk' 'dyski' 'dysków' }), $(if ($e.DiskMax) { "maks. $(Format-SizeGB $e.DiskMax)" }), $(if ("$($r.DisksGB)" -ne '') { "zajęte $(Format-SizeGB $r.DisksGB)" }), $(if ($e.DiskUnk) { "rozmiar nieznany: $($e.DiskUnk)" })) | Where-Object { $_ }) -join ', '
+                $dsk = (@($(if ($e.DiskNA) { 'liczba dysków nieznana' } elseif ($e.DiskCnt) { Get-PlCount $e.DiskCnt 'dysk' 'dyski' 'dysków' }), $(if ($e.DiskMax) { "maks. $(Format-SizeGB $e.DiskMax)" }), $(if ("$($r.DisksGB)" -ne '') { "zajęte $(Format-SizeGB $r.DisksGB)" }), $(if ($e.DiskUnk) { "rozmiar nieznany: $($e.DiskUnk)" })) | Where-Object { $_ }) -join ', '
                 $who = if ($sr) { "$($sr.Display)$(if ($sr.Status -ne 'ok') { " ($($stTxt[$sr.Status]))" })" } elseif ($e.Replica) { 'replika' } elseif ($e.Linux) { 'Linux (nie skanowany)' } else { 'spoza listy' }
                 $os = "$($r.PSObject.Properties['GuestOS'].Value)"; if (-not $os -and $sr -and $sr.S) { $os = "$($sr.S.OS)" }
                 $nt = [System.Collections.Generic.List[string]]::new()
@@ -9688,6 +9723,7 @@ h2.cl{border-top:1px solid var(--line);padding-top:18px}
             $w.Write('</div>')
             if ($hr.NoList) { $w.Write("<p class=""muted"">$(HtmlEnc $hr.NoList)</p>") }
             else { Write-InfraCapacity $w (Get-InfraCapacity @($hr)); & $vmTable $hr }
+            if ($hr.Moved.Count) { $w.Write("<p class=""muted"">Maszyny z migawki hosta, które są teraz w bieżących danych innego hosta (liczone tam): $(HtmlEnc ($hr.Moved -join '; '))</p>") }
             $w.Write('</div>')
         }
         foreach ($cn in $x.Clusters.Keys) {
@@ -9709,7 +9745,7 @@ h2.cl{border-top:1px solid var(--line);padding-top:18px}
             [pscustomobject]@{ Serwer = $r.Display; Platforma = $(if ($r.Kind -eq 'physical') { 'fizyczny' } else { "maszyna wirtualna $($r.Hv)" }); 'Sprzęt / zasoby' = (& $res $r); System = "$($r.S.OS)"
                 'Role i usługi' = "$($r.RoleText)$(if ($r.Derived -and $r.RoleText) { ' *' })"; 'Dane z' = "$($r.At)$(if ($r.Status -ne 'ok') { " ($($stTxt[$r.Status]))" })"; Flag = $(if ($r.Status -ne 'ok') { 'muted' } else { '' }) }
         })
-        $orph = @($all | Where-Object { $_.Kind -eq 'hvvm' -and -not $_.InHost } | Sort-Object Display)
+        $orph = @($all | Where-Object { $_.Kind -eq 'hvvm' -and -not $_.InHost -and -not $_.Alias } | Sort-Object Display)
         if ($orph.Count) {
             $w.Write("<h3>Maszyny Hyper-V na hostach spoza zestawienia <span class=""muted"">($($orph.Count))</span></h3>")
             Write-HtmlTable $w @(foreach ($r in $orph) {
