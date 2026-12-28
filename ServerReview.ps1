@@ -22,6 +22,8 @@
     klasyfikacja błędu WinRM, stan maszyny wirtualnej na hoście Hyper-V), a każdy wynik trafia do dziennika
     dostępności. Dziennik operacji (panel na dole okna, Ctrl+L) zapisuje się do Logs\ServerReview_RRRRMMDD.log.
     Program można zablokować PIN-em (przycisk z kłódką, Ctrl+Shift+L, automatycznie po bezczynności).
+    Widok „Weryfikacja stanu” (Ctrl+4) w kilka sekund na serwer sprawdza bieżący stan bez pełnego skanu: usługi automatyczne i kluczowe
+    usługi ról, zdarzenia z 1 h i 24 h, obciążenie, dyski, oczekujący restart, certyfikaty, karty sieciowe, Hyper-V, klaster, kontroler domeny.
     Maszyny z Linuksem nie są skanowane – są rozpoznawane na hostach Hyper-V i pomijane.
 
 .PARAMETER ServerListFile
@@ -116,6 +118,15 @@ $Config = [ordered]@{
     VcpuRatioWarn          = 6
     HvHostMinFreeGB        = 8        # host Hyper-V: zajęty RAM to normalny stan (pamięć maszyn), liczy się zapas wolnej pamięci
     VmOffInfoDays          = 30       # maszyna wyłączona dłużej = prawdopodobnie wycofana
+    # Weryfikacja stanu serwerów (widok „Weryfikacja stanu”, Ctrl+4): lekkie sprawdzenie bieżącego stanu i progi jego oceny
+    HealthErr1hWarn        = 10       # błędy (System + Application) w ostatniej godzinie: ostrzeżenie od tylu
+    HealthErr24hWarn       = 100      # błędy w ostatnich 24 h: ostrzeżenie od tylu
+    HealthWarn24hWarn      = 500      # ostrzeżenia w ostatnich 24 h: ostrzeżenie od tylu
+    HealthCpuWarnPct       = 90       # CPU (średnia z 3 pomiarów co ok. 1 s): ostrzeżenie od [%]
+    HealthCertDays         = 14       # certyfikaty komputera wygasające w ciągu tylu dni (także wygasłe w ostatnich 30 dniach, bez następcy)
+    HealthMaxEvents        = 5000     # limit odczytywanych zdarzeń z 24 h (osobno System i Application)
+    HealthTimeoutSec       = 60       # limit czasu sprawdzenia jednego serwera [s]
+    HealthAutoMinutes      = 0        # sprawdzanie automatyczne co tyle minut (0 = wyłączone)
     # Active Directory: przycisk „Pobierz z AD” (pusta ścieżka = cała domena) i diagnoza kont komputerów
     AdSearchBase           = ''
     AdInactiveDays         = 60
@@ -2539,6 +2550,333 @@ $Collector = {
 }
 #endregion
 
+#region ── Weryfikacja stanu: lekki skrypt uruchamiany zdalnie (kilka sekund na serwer) ─────────
+# Osobny od kolektora: tylko bieżący stan (usługi, zdarzenia z 1 h i 24 h, obciążenie, dyski, role), bez migawek i porównań. Wyłącznie odczyt,
+# zgodny z PowerShell 4.0, bez treści uznawanych przez PowerShell za podejrzane (kontrola CI: Content – także w komentarzach). Każdy blok
+# w osobnym try: błąd jednego sprawdzenia trafia do Errors, a wynik (jeden obiekt JSON) wraca zawsze; za nim znacznik czasu serwera (różnica zegarów).
+$HealthCollector = {
+    param([int]$MaxEvents = 5000, [int]$CertDays = 14)
+    $ProgressPreference = 'SilentlyContinue'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $now = Get-Date
+    $errs = New-Object System.Collections.Generic.List[string]
+    $r = [ordered]@{ HealthVersion = 1; ComputerName = "$env:COMPUTERNAME" }
+    function E([string]$Name, $Er) { $errs.Add("$Name`: $($Er.Exception.Message)") }
+    function Short([string]$s, [int]$n) { $s = "$s" -replace '\s+', ' '; if ($s.Length -gt $n) { $s.Substring(0, $n) + '...' } else { $s.Trim() } }
+    function D($dt) { if ($dt) { try { ([datetime]$dt).ToString('yyyy-MM-dd HH:mm') } catch { "$dt" } } else { '' } }
+    function Msg($e) { try { "$($e.FormatDescription())" } catch { '' } }
+    # Zdarzenia wprost przez EventLogReader, od najnowszych, bez formatowania treści (jak EvRead w kolektorze)
+    function Read-Ev([string]$Log, [string]$XPath, [int]$Max) {
+        $q = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery -ArgumentList $Log, ([System.Diagnostics.Eventing.Reader.PathType]::LogName), $XPath
+        $q.ReverseDirection = $true
+        $rd = New-Object System.Diagnostics.Eventing.Reader.EventLogReader -ArgumentList $q
+        $n = 0
+        try { while ($n -lt $Max) { $e = $rd.ReadEvent(); if (-not $e) { break }; $e; $n++ } } finally { $rd.Dispose() }
+    }
+    try {
+    # Usługi: jedno zapytanie – od niego zależy też, które moduły ładujemy (przed ErrorActionPreference = 'Stop', jak w kolektorze)
+    $svc = @(); $byName = @{}; $svcOk = $false
+    try { $svc = @(Get-CimInstance Win32_Service -OperationTimeoutSec 20 -ErrorAction Stop); foreach ($s in $svc) { $byName["$($s.Name)"] = $s }; $svcOk = $true } catch { E 'Usługi' $_ }
+    $running = { param($n) $s = $byName[$n]; [bool]($s -and "$($s.State)" -eq 'Running') }
+    foreach ($m in 'Storage', 'NetAdapter', 'NetTCPIP') { Import-Module $m -ErrorAction SilentlyContinue -WarningAction SilentlyContinue 2>$null }
+    if ($byName['vmms']) { Import-Module Hyper-V -ErrorAction SilentlyContinue -WarningAction SilentlyContinue 2>$null }
+    if (& $running 'ClusSvc') { Import-Module FailoverClusters -ErrorAction SilentlyContinue -WarningAction SilentlyContinue 2>$null }
+    if (& $running 'W3SVC') { Import-Module WebAdministration -ErrorAction SilentlyContinue -WarningAction SilentlyContinue 2>$null }
+    # moduł ActiveDirectory bez dysku AD: (jego utworzenie łączy się z usługami sieci Web AD i trwa kilka sekund)
+    if ($byName['NTDS']) { $env:ADPS_LoadDefaultDrive = '0'; Import-Module ActiveDirectory -ErrorAction SilentlyContinue -WarningAction SilentlyContinue 2>$null }
+    $ErrorActionPreference = 'Stop'
+
+    # ── System: uptime, pamięć, rola w domenie ──
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 15
+        $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 15
+        $r.OS = "$($os.Caption)".Trim(); $r.Build = "$($os.Version)"; $r.Model = "$($cs.Manufacturer) $($cs.Model)".Trim()
+        $r.LastBoot = D $os.LastBootUpTime
+        $r.UptimeHours = [math]::Round(($now - $os.LastBootUpTime).TotalHours, 1)
+        $r.RamGB = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1); $r.RamFreeGB = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+        if ($os.TotalVisibleMemorySize) { $r.RamPct = [int](100 - $os.FreePhysicalMemory / $os.TotalVisibleMemorySize * 100) }
+        if ($os.TotalVirtualMemorySize) { $r.CommitPct = [int](100 - $os.FreeVirtualMemory / $os.TotalVirtualMemorySize * 100) }
+        $r.Domain = "$($cs.Domain)"; $r.DomainRoleId = [int]$cs.DomainRole; $r.IsDC = ([int]$cs.DomainRole -ge 4)
+        $r.LogicalCpus = [int]$cs.NumberOfLogicalProcessors
+    } catch { E 'System' $_ }
+    $r.PSVersion = "$($PSVersionTable.PSVersion)"
+
+    # ── CPU: średnia z 3 pomiarów co ok. 1 s (licznik _Total – pierwszy odczyt bywa zerowy); procesy: różnica czasu procesora
+    #    z Get-Process w tym samym okresie (szybciej niż klasa wydajności procesów WMI i bez zależności od liczników wydajności) ──
+    $p0 = @{}; $t0 = $sw.Elapsed
+    try { foreach ($p in @(Get-Process)) { if ($p.Id) { try { $p0[[int]$p.Id] = $p.TotalProcessorTime.Ticks } catch { } } } } catch { E 'Procesy' $_ }
+    $cq = "SELECT PercentProcessorTime FROM Win32_PerfFormattedData_PerfOS_Processor WHERE Name='_Total'"
+    try {
+        [void](Get-CimInstance -Query $cq -OperationTimeoutSec 15)
+        $smp = New-Object System.Collections.Generic.List[int]
+        for ($i = 0; $i -lt 3; $i++) { Start-Sleep -Milliseconds 1000; $smp.Add([int](@(Get-CimInstance -Query $cq -OperationTimeoutSec 15)[0].PercentProcessorTime)) }
+        $r.CpuSamples = $smp.ToArray(); $r.CpuPct = [int][math]::Round(($smp | Measure-Object -Average).Average)
+    } catch {
+        # liczniki wydajności uszkodzone albo wyłączone: chwilowe obciążenie z Win32_Processor
+        $ce = $_
+        try { Start-Sleep -Milliseconds 1000; $r.CpuPct = [int](@(Get-CimInstance Win32_Processor -OperationTimeoutSec 15) | Measure-Object LoadPercentage -Average).Average; $r.CpuSource = 'Win32_Processor' } catch { E 'CPU' $ce }
+    }
+    try {
+        $el = [double]($sw.Elapsed - $t0).Ticks; $nc = [Math]::Max(1, [int]$r.LogicalCpus)
+        $pl = @(foreach ($p in @(Get-Process)) {
+            if (-not $p.Id) { continue }
+            $c = $null
+            if ($el -gt 0 -and $p0.ContainsKey([int]$p.Id)) { try { $c = [math]::Round(($p.TotalProcessorTime.Ticks - $p0[[int]$p.Id]) / $el / $nc * 100, 1) } catch { } }
+            [pscustomobject]@{ Name = "$($p.ProcessName)"; Pid = [int]$p.Id; Cpu = $c; MB = [math]::Round([double]$p.WorkingSet64 / 1MB) }
+        })
+        $r.TopCpu = @($pl | Where-Object { $null -ne $_.Cpu } | Sort-Object Cpu -Descending | Select-Object -First 3)
+        $r.TopMem = @($pl | Sort-Object MB -Descending | Select-Object -First 3)
+    } catch { E 'Procesy' $_ }
+
+    # ── Wolumeny lokalne (litery i punkty montowania; wolumeny CSV – niżej, raportuje je właściciel) ──
+    $vols = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($v in @(Get-CimInstance Win32_Volume -Filter 'DriveType=3' -OperationTimeoutSec 15)) {
+            if (-not $v.Name -or -not $v.Capacity -or "$($v.Name)" -like '\\?\*' -or "$($v.FileSystem)" -eq 'CSVFS') { continue }
+            $vols.Add([pscustomobject]@{ Drive = "$($v.Name)".TrimEnd('\'); Label = "$($v.Label)"; SizeGB = [math]::Round($v.Capacity / 1GB, 1); FreeGB = [math]::Round($v.FreeSpace / 1GB, 1); FreePct = [math]::Round($v.FreeSpace / $v.Capacity * 100, 1); Csv = $false })
+        }
+    } catch { E 'Dyski' $_ }
+
+    # ── Usługi automatyczne niedziałające (filtr pomijanych usług, start wyzwalany zdarzeniem i kody wyjścia – na stacji); bez listy usług – brak wyniku, nie zero ──
+    if ($svcOk) { try {
+        $r.AutoStopped = @(foreach ($s in $svc) {
+            if ("$($s.StartMode)" -ne 'Auto' -or "$($s.State)" -eq 'Running') { continue }
+            [pscustomobject]@{
+                Name = "$($s.Name)"; DisplayName = "$($s.DisplayName)"; State = "$($s.State)"; Delayed = [bool]$s.DelayedAutoStart
+                ExitCode = $(if ([int64]$s.ExitCode -eq 1066 -and $s.ServiceSpecificExitCode) { "1066/$($s.ServiceSpecificExitCode)" } else { "$($s.ExitCode)" })
+                Trigger = [bool](Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.Name)\TriggerInfo")
+            }
+        })
+    } catch { E 'Usługi automatyczne' $_ } }
+
+    # ── Kluczowe usługi ról (tylko obecne na serwerze i niewyłączone); Sev: crit – zatrzymana to problem krytyczny, warn – ostrzeżenie ──
+    if ($svcOk) { try {
+        $key = New-Object System.Collections.Generic.List[object]
+        function K([string]$Role, [string]$Name, [string]$Sev = 'crit', [switch]$AutoOnly) {
+            $s = $byName[$Name]
+            if (-not $s -or "$($s.StartMode)" -eq 'Disabled' -or ($AutoOnly -and "$($s.StartMode)" -ne 'Auto')) { return }
+            $key.Add([pscustomobject]@{ Role = $Role; Name = "$($s.Name)"; DisplayName = "$($s.DisplayName)"; State = "$($s.State)"; StartMode = "$($s.StartMode)"; Sev = $Sev })
+        }
+        if ($r.IsDC -or $byName['NTDS']) { foreach ($n in 'NTDS', 'Netlogon', 'Kdc', 'DFSR', 'NtFrs', 'W32Time') { K 'AD DS' $n }; K 'AD DS' 'ADWS' 'warn' }
+        K 'DNS' 'DNS'
+        K 'IIS' 'W3SVC'; K 'IIS' 'WAS'
+        foreach ($s in @($svc | Where-Object { "$($_.Name)" -eq 'MSSQLSERVER' -or "$($_.Name)" -like 'MSSQL$*' } | Sort-Object Name)) {
+            K 'SQL Server' "$($s.Name)" 'crit' -AutoOnly
+            K 'SQL Server' $(if ("$($s.Name)" -eq 'MSSQLSERVER') { 'SQLSERVERAGENT' } else { 'SQLAgent$' + "$($s.Name)".Substring(6) }) 'warn' -AutoOnly
+        }
+        K 'DHCP' 'DHCPServer'
+        K 'Hyper-V' 'vmms'
+        K 'Klaster' 'ClusSvc' 'crit' -AutoOnly
+        K 'AD CS' 'CertSvc' 'crit' -AutoOnly
+        K 'WSUS' 'WsusService' 'warn' -AutoOnly
+        # serwer wydruku: udostępnione drukarki (atrybut 0x8 w rejestrze bufora – odczyt bez działającej usługi Spooler)
+        $shared = 0
+        try { foreach ($pk in @(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction Stop)) { $a = $pk.GetValue('Attributes'); if ($null -ne $a -and ([int64]$a -band 8)) { $shared++ } } } catch { }
+        $r.SharedPrinters = $shared
+        if ($shared) { K 'Serwer wydruku' 'Spooler' }
+        K 'Zarządzanie' 'WinRM'
+        $r.KeyServices = $key.ToArray()
+        $r.Roles = [string[]]@($key | Where-Object { $_.Role -ne 'Zarządzanie' } | ForEach-Object { $_.Role } | Select-Object -Unique)
+    } catch { E 'Kluczowe usługi' $_ } }
+
+    # ── Oczekujący restart (te same klucze co kolektor) i oczekujące operacje na plikach (PendingFileRenameOperations) ──
+    try {
+        $pr = @()
+        if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pr += 'CBS' }
+        if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pr += 'Windows Update' }
+        $a = "$((Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName').GetValue('ComputerName'))"
+        $b = "$((Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName').GetValue('ComputerName'))"
+        if ($a -and $b -and $a -ne $b) { $pr += 'zmiana nazwy komputera' }
+        $r.PendingReboot = [string[]]$pr
+        $pf = (Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').GetValue('PendingFileRenameOperations')
+        $r.PendingFileRename = @($pf | Where-Object { "$_".Trim() }).Count
+    } catch { E 'Oczekujący restart' $_ }
+
+    # ── Zdarzenia System i Application z 24 h: jedno zapytanie XPath na dziennik (poziomy 1–3), od najnowszych, z limitem; treść formatowana
+    #    tylko dla przykładów. Alarmy (tylko System): dysk, NTFS, WHEA, nieoczekiwane wyłączenie, BSOD, awarie usług ──
+    $alarmIds = @{ 'disk' = @(7, 51, 153); 'ntfs' = @(55, 98, 137); 'microsoft-windows-ntfs' = @(55, 98, 137); 'microsoft-windows-whea-logger' = @(17, 18, 19, 47)
+                   'microsoft-windows-kernel-power' = @(41); 'eventlog' = @(6008); 'microsoft-windows-wer-systemerrorreporting' = @(1001); 'bugcheck' = @(1001); 'service control manager' = @(7031, 7034) }
+    $alarm = @{}
+    function AddAlarm($e) {
+        $p = "$($e.ProviderName)"; $id = [int]$e.Id; $ai = $alarmIds[$p.ToLowerInvariant()]
+        if (-not $ai -or $ai -notcontains $id) { return }
+        $k = "$p|$id"; $g = $alarm[$k]
+        if (-not $g) { $g = @{ Source = $p; Id = $id; N = 0; Last = $e.TimeCreated; Rec = $e }; $alarm[$k] = $g }
+        $g.N++
+    }
+    $since1 = $now.AddHours(-1)
+    $xp = '*[System[(Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 86400000]]]'
+    $logs = New-Object System.Collections.Generic.List[object]
+    $sysCapped = $false
+    foreach ($lg in 'System', 'Application') {
+        try {
+            $c = @{ C1 = 0; E1 = 0; W1 = 0; C24 = 0; E24 = 0; W24 = 0 }; $grp = @{}; $n = 0; $oldest = $null
+            foreach ($e in @(Read-Ev $lg $xp $MaxEvents)) {
+                $n++; $t = $e.TimeCreated; $lv = [int]$e.Level; $h1 = ($t -ge $since1); $oldest = $t
+                if ($lv -le 1) { $c.C24++; if ($h1) { $c.C1++ } } elseif ($lv -eq 2) { $c.E24++; if ($h1) { $c.E1++ } } else { $c.W24++; if ($h1) { $c.W1++ } }
+                $k = "$($e.ProviderName)|$($e.Id)"; $g = $grp[$k]
+                if (-not $g) { $g = @{ Source = "$($e.ProviderName)"; Id = [int]$e.Id; N = 0; Lv = $lv; Last = $t; Rec = $e }; $grp[$k] = $g }
+                $g.N++; if ($lv -lt $g.Lv) { $g.Lv = $lv }
+                if ($lg -eq 'System') { AddAlarm $e }
+            }
+            $capped = ($n -ge $MaxEvents)
+            if ($lg -eq 'System') { $sysCapped = $capped }
+            $top = @($grp.Values | Sort-Object @{ e = { $_.N }; Descending = $true }, @{ e = { $_.Lv } } | Select-Object -First 3 | ForEach-Object { [pscustomobject]@{ Source = $_.Source; Id = $_.Id; Count = $_.N; Level = $_.Lv; Last = (D $_.Last); Message = (Short (Msg $_.Rec) 220) } })
+            $logs.Add([pscustomobject]@{ Log = $lg; C1 = $c.C1; E1 = $c.E1; W1 = $c.W1; C24 = $c.C24; E24 = $c.E24; W24 = $c.W24; Read = $n; Capped = $capped
+                                         Oldest = (D $oldest); CoveredHours = $(if ($capped -and $oldest) { [math]::Round(($now - $oldest).TotalHours, 1) } else { 24 }); Top = $top })
+        } catch { E "Zdarzenia ($lg)" $_ }
+    }
+    $r.Events = $logs.ToArray()
+    # limit osiągnięty w System: zdarzenia alarmowe osobnym, wąskim zapytaniem z całej doby (inaczej zalew ostrzeżeń mógłby je ukryć)
+    if ($sysCapped) {
+        try {
+            $ids = (@($alarmIds.Values | ForEach-Object { $_ } | Sort-Object -Unique | ForEach-Object { "EventID=$_" }) -join ' or ')
+            $alarm = @{}
+            foreach ($e in @(Read-Ev 'System' "*[System[(Level=1 or Level=2 or Level=3) and ($ids) and TimeCreated[timediff(@SystemTime) <= 86400000]]]" 1000)) { AddAlarm $e }
+        } catch { E 'Zdarzenia alarmowe' $_ }
+    }
+    $r.Alarms = @($alarm.Values | Sort-Object @{ e = { $_.Last }; Descending = $true } | ForEach-Object { [pscustomobject]@{ Source = $_.Source; Id = $_.Id; Count = $_.N; Last = (D $_.Last); Message = (Short (Msg $_.Rec) 220) } })
+
+    # ── Dyski fizyczne poza stanem Healthy (S2D: tylko dyski podłączone do tego węzła, jak w kolektorze) ──
+    if (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue) {
+        try {
+            $pds = $null
+            if ((Get-Command Get-StorageNode -ErrorAction SilentlyContinue) -and @(Get-StoragePool -IsPrimordial $false -ErrorAction SilentlyContinue | Where-Object { $_.IsClustered }).Count) {
+                try {
+                    $stn = @(Get-StorageNode -ErrorAction Stop | Where-Object { "$($_.Name)" -eq $env:COMPUTERNAME -or "$($_.Name)" -like "$env:COMPUTERNAME.*" })
+                    $seen = @{}
+                    if ($stn.Count) { $pds = @($stn | Get-PhysicalDisk -PhysicallyConnected -ErrorAction Stop | Where-Object { $k = "$($_.UniqueId)|$($_.SerialNumber)"; if ($seen.ContainsKey($k)) { $false } else { $seen[$k] = 1; $true } }) }
+                } catch { $pds = $null }
+            }
+            if ($null -eq $pds) { $pds = @(Get-PhysicalDisk -ErrorAction Stop) }
+            $pds = @($pds | Where-Object { "$($_.BusType)" -ne 'USB' })
+            $r.PhysicalDiskCount = $pds.Count
+            $r.PhysicalDisksBad = @($pds | Where-Object { "$($_.HealthStatus)" -ne 'Healthy' } | ForEach-Object { [pscustomobject]@{ Name = "$($_.FriendlyName)"; Serial = "$($_.SerialNumber)".Trim(); Media = "$($_.MediaType)"; Health = "$($_.HealthStatus)"; Status = (@($_.OperationalStatus) -join ', '); Usage = "$($_.Usage)" } })
+        } catch { E 'Dyski fizyczne' $_ }
+    }
+
+    # ── Karty sieciowe fizyczne; dla niedziałających: czy mają ręcznie ustawiony adres IPv4 (karta używana, a nie wolny port) ──
+    if (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue) {
+        try {
+            $r.Adapters = @(foreach ($a in @(Get-NetAdapter -Physical -ErrorAction Stop)) {
+                $st = "$($a.Status)"; $cfg = $false
+                if ($st -ne 'Up' -and $st -ne 'Disabled') { try { $cfg = [bool]@(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction Stop | Where-Object { "$($_.PrefixOrigin)" -eq 'Manual' }).Count } catch { } }
+                [pscustomobject]@{ Name = "$($a.Name)"; Description = "$($a.InterfaceDescription)"; Status = $st; Speed = "$($a.LinkSpeed)"; Configured = $cfg }
+            })
+        } catch { E 'Karty sieciowe' $_ }
+    }
+
+    # ── Certyfikaty komputera (LocalMachine\My z kluczem prywatnym): wygasające w ciągu $CertDays dni albo wygasłe w ostatnich 30 dniach,
+    #    bez następcy (inny certyfikat z tym samym podmiotem ważny dłużej) ──
+    try {
+        $all = @(Get-ChildItem -LiteralPath 'Cert:\LocalMachine\My' -ErrorAction Stop | Where-Object { $_.HasPrivateKey })
+        $r.Certs = @(foreach ($c in $all) {
+            $dl = [int][math]::Floor(($c.NotAfter - $now).TotalDays)
+            if ($dl -gt $CertDays -or $dl -lt -30) { continue }
+            if (@($all | Where-Object { $_.Subject -eq $c.Subject -and $_.Thumbprint -ne $c.Thumbprint -and $_.NotAfter -gt $now.AddDays($CertDays) }).Count) { continue }
+            $sub = "$($c.Subject)"; if (-not $sub) { try { $sub = (@($c.DnsNameList | ForEach-Object { "$($_.Unicode)" }) -join ', ') } catch { } }
+            [pscustomobject]@{ Subject = (Short $sub 120); Issuer = (Short "$($c.Issuer)" 80); NotAfter = (D $c.NotAfter); DaysLeft = $dl; Thumbprint = "$($c.Thumbprint)" }
+        })
+    } catch { E 'Certyfikaty' $_ }
+
+    # ── Hyper-V: maszyny w stanie krytycznym, wstrzymane, zapisane albo działające bez heartbeatu (Windows albo system nieznany) ──
+    if ($byName['vmms']) {
+        if (Get-Command Get-VM -ErrorAction SilentlyContinue) {
+            try {
+                $vms = @(Get-VM -ErrorAction Stop)
+                $prim = @($vms | Where-Object { "$($_.ReplicationMode)" -notmatch 'Replica' })
+                $bad = @(foreach ($vm in $vms) {
+                    $st = "$($vm.State)"; $hb = "$($vm.Heartbeat)"; $sev = ''; $why = ''
+                    if ($st -like '*Critical') { $sev = 'crit'; $why = "stan $st – Hyper-V nie ma dostępu do plików maszyny (wolumen albo CSV niedostępny lub pełny)" }
+                    elseif ($st -eq 'Paused') { $sev = 'crit'; $why = 'wstrzymana (Paused) – najczęściej brak miejsca na wolumenie z jej dyskami' }
+                    elseif ($st -eq 'Saved' -and "$($vm.ReplicationMode)" -notmatch 'Replica') { $sev = 'warn'; $why = 'w stanie zapisanym (Saved)' }
+                    elseif ($st -like 'Running*' -and $vm.Uptime.TotalMinutes -gt 10 -and $hb -match '^(LostCommunication|NoContact|Error)') {
+                        # system gościa z usług integracji (KVP) – Linux bez heartbeatu to nie zawieszenie (jak w analizie skanu)
+                        $gos = ''
+                        try {
+                            foreach ($kc in @(Get-CimInstance -Namespace 'root\virtualization\v2' -ClassName Msvm_KvpExchangeComponent -Filter "SystemName='$($vm.VMId)'" -OperationTimeoutSec 10)) {
+                                foreach ($it in @($kc.GuestIntrinsicExchangeItems)) { $x = [xml]$it; if ("$(@($x.INSTANCE.PROPERTY | Where-Object { $_.NAME -eq 'Name' })[0].VALUE)" -eq 'OSName') { $gos = "$(@($x.INSTANCE.PROPERTY | Where-Object { $_.NAME -eq 'Data' })[0].VALUE)" } }
+                            }
+                        } catch { }
+                        if (-not $gos -or $gos -match 'Windows') { $sev = 'warn'; $why = "działa, ale nie odpowiada na heartbeat ($hb) – system gościa może być zawieszony" }
+                    }
+                    if ($sev) { [pscustomobject]@{ Name = "$($vm.Name)"; State = $st; Heartbeat = $hb; Sev = $sev; Why = $why } }
+                })
+                $r.HyperV = [pscustomobject]@{ Total = $prim.Count; Running = @($prim | Where-Object { "$($_.State)" -like 'Running*' }).Count; Replicas = $vms.Count - $prim.Count; Bad = $bad }
+            } catch { E 'Hyper-V' $_ }
+        } else { $errs.Add('Hyper-V: brak modułu PowerShell Hyper-V na hoście (Install-WindowsFeature Hyper-V-PowerShell)') }
+    }
+
+    # ── Klaster: węzły poza Up, wolumeny CSV poza Online, role Failed / PartialOnline; wolne miejsce CSV raportuje właściciel wolumenu ──
+    if (& $running 'ClusSvc') {
+        if (Get-Command Get-ClusterNode -ErrorAction SilentlyContinue) {
+            try {
+                $nodes = @(Get-ClusterNode -ErrorAction Stop)
+                $csvs = @(); try { $csvs = @(Get-ClusterSharedVolume -ErrorAction Stop) } catch { E 'Klaster (CSV)' $_ }
+                $grps = @(Get-ClusterGroup -ErrorAction Stop)
+                $cn = ''; try { $cn = "$((Get-Cluster -ErrorAction Stop).Name)" } catch { }
+                $r.Cluster = [pscustomobject]@{
+                    Name = $cn; Nodes = $nodes.Count; Csv = $csvs.Count; Groups = $grps.Count
+                    NodesBad = @($nodes | Where-Object { "$($_.State)" -ne 'Up' } | ForEach-Object { [pscustomobject]@{ Name = "$($_.Name)"; State = "$($_.State)" } })
+                    CsvBad = @($csvs | Where-Object { "$($_.State)" -ne 'Online' } | ForEach-Object { [pscustomobject]@{ Name = "$($_.Name)"; State = "$($_.State)"; Owner = "$($_.OwnerNode.Name)" } })
+                    GroupsBad = @($grps | Where-Object { "$($_.State)" -eq 'Failed' -or "$($_.State)" -eq 'PartialOnline' } | ForEach-Object { [pscustomobject]@{ Name = "$($_.Name)"; State = "$($_.State)"; Owner = "$($_.OwnerNode.Name)"; Type = "$($_.GroupType)" } })
+                }
+                foreach ($cv in $csvs) {
+                    if ("$($cv.OwnerNode.Name)" -ne $env:COMPUTERNAME) { continue }
+                    foreach ($vi in @($cv.SharedVolumeInfo)) { $pt = $vi.Partition; if ($pt -and $pt.Size) { $vols.Add([pscustomobject]@{ Drive = "$($vi.FriendlyVolumeName)"; Label = "CSV $($cv.Name)"; SizeGB = [math]::Round($pt.Size / 1GB, 1); FreeGB = [math]::Round($pt.FreeSpace / 1GB, 1); FreePct = [math]::Round($pt.FreeSpace / $pt.Size * 100, 1); Csv = $true }) } }
+                }
+            } catch { E 'Klaster' $_ }
+        } else { $errs.Add('Klaster: brak modułu PowerShell FailoverClusters na węźle (Install-WindowsFeature RSAT-Clustering-PowerShell)') }
+    }
+    $r.Volumes = $vols.ToArray()
+
+    # ── Kontroler domeny: udziały SYSVOL i NETLOGON, SysvolReady, błędy replikacji AD (moduł ActiveDirectory) i błędy dzienników replikacji z 24 h ──
+    if ($r.IsDC) {
+        $dc = [ordered]@{ ReplSource = 'zdarzenia' }
+        try {
+            $sh = @(Get-CimInstance Win32_Share -Filter "Name='SYSVOL' OR Name='NETLOGON'" -OperationTimeoutSec 15)
+            $dc.Sysvol = [bool]@($sh | Where-Object { "$($_.Name)" -eq 'SYSVOL' }).Count; $dc.Netlogon = [bool]@($sh | Where-Object { "$($_.Name)" -eq 'NETLOGON' }).Count
+        } catch { E 'Kontroler domeny (udziały)' $_ }
+        try { $v = (Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters').GetValue('SysvolReady'); if ($null -ne $v) { $dc.SysvolReady = [int]$v } } catch { }
+        if (Get-Command Get-ADReplicationFailure -ErrorAction SilentlyContinue) {
+            try {
+                $dc.ReplFailures = @(Get-ADReplicationFailure -Target $env:COMPUTERNAME -ErrorAction Stop | Where-Object { [int]$_.FailureCount -gt 0 } | ForEach-Object {
+                    [pscustomobject]@{ Partner = ("$($_.Partner)" -replace '^CN=NTDS Settings,CN=([^,]+),.*$', '$1'); Count = [int]$_.FailureCount; First = (D $_.FirstFailureTime); LastError = [int64]$_.LastError; Type = "$($_.FailureType)" } })
+                $dc.ReplSource = 'Get-ADReplicationFailure'
+            } catch { E 'Replikacja AD' $_ }
+        }
+        foreach ($x in @{ L = 'Directory Service'; K = 'DsErrors' }, @{ L = 'DFS Replication'; K = 'DfsrErrors' }) {
+            try {
+                $ev = @(Read-Ev $x.L '*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 86400000]]]' 500)
+                $dc[$x.K] = $ev.Count
+                if ($ev.Count) { $dc["$($x.K)Last"] = "$(D $ev[0].TimeCreated), ID $($ev[0].Id): $(Short (Msg $ev[0]) 200)" }
+            } catch { if ($_.Exception.GetType().Name -ne 'EventLogNotFoundException') { E "Kontroler domeny ($($x.L))" $_ } }   # brak dziennika (np. SYSVOL na FRS) to nie błąd
+        }
+        $r.Dc = [pscustomobject]$dc
+    }
+
+    # ── IIS: zatrzymane witryny i pule aplikacji uruchamiane automatycznie ──
+    if ((& $running 'W3SVC') -and (Get-Command Get-Website -ErrorAction SilentlyContinue)) {
+        try {
+            $iis = New-Object System.Collections.Generic.List[object]
+            foreach ($ws in @(Get-Website)) { $auto = $true; try { $auto = [bool]$ws.serverAutoStart } catch { }; if ("$($ws.state)" -ne 'Started' -and $auto) { $iis.Add([pscustomobject]@{ Type = 'Witryna'; Name = "$($ws.name)"; State = "$($ws.state)" }) } }
+            foreach ($ap in @(Get-ChildItem IIS:\AppPools -ErrorAction Stop)) { $auto = $true; try { $auto = [bool]$ap.autoStart } catch { }; if ("$($ap.State)" -ne 'Started' -and $auto) { $iis.Add([pscustomobject]@{ Type = 'Pula aplikacji'; Name = "$($ap.Name)"; State = "$($ap.State)" }) } }
+            $r.Iis = $iis.ToArray()
+        } catch { E 'IIS' $_ }
+    }
+    } catch { $errs.Add("Weryfikacja: $($_.Exception.Message) [linia $($_.InvocationInfo.ScriptLineNumber)]") }
+
+    $r.Errors = [string[]]@($errs | Select-Object -Unique)
+    $r.DurationSec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+    $r.CollectedUtc = [DateTime]::UtcNow.ToString('o')
+    $j = $null
+    try { $j = [pscustomobject]$r | ConvertTo-Json -Depth 6 -Compress } catch { $j = '{"HealthVersion":1,"Errors":[' + (ConvertTo-Json ("Weryfikacja (JSON): $($_.Exception.Message)") -Compress) + ']}' }
+    $j
+    # czas serwera po serializacji – stacja liczy różnicę zegarów (jak przy skanie)
+    '@@SRTIME@@' + [DateTime]::UtcNow.ToString('o')
+}
+#endregion
+
 #region ── Funkcje wykonywane w wątkach tła (skan, diagnostyka, wczytywanie migawek) ─
 # Funkcje z tego regionu działają zarówno w wątku okna, jak i w pulach wątków tła – ich treść jest wklejana do
 # skryptu wątku ($script:WorkerScript), więc mogą korzystać tylko z siebie nawzajem i z parametrów (bez $script:/$Config/$ui).
@@ -3357,6 +3695,27 @@ $res = [ordered]@{
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try { $Sync.Started[$Target] = [DateTime]::UtcNow } catch {}
 try {
+    # Kolektor (skan) i skrypt weryfikacji stanu (Health) są kompilowane na serwerze w try: błąd składni na starszym PowerShell (np. 4.0 na 2012 R2)
+    # daje czytelny błąd z wersją PowerShell, a nie „brak połączenia”
+    $boot = {
+        param([string]$Text, [object[]]$CArgs)
+        # PowerShell 2.0 (2008 R2 bez WMF): kolektor się nie skompiluje, a ConvertTo-Json poniżej nie istnieje – komunikat bez poleceń
+        if ($PSVersionTable.PSVersion.Major -lt 3) { return ('{"Fatal":"PowerShell ' + $PSVersionTable.PSVersion + ' na serwerze jest za stary – kolektor wymaga PowerShell 4.0 lub nowszego (WMF 5.1)"}') }
+        $sb = $null
+        try { $sb = [scriptblock]::Create($Text) }
+        catch { return ('{"Fatal":' + (ConvertTo-Json ("kolektor nie kompiluje się w PowerShell $($PSVersionTable.PSVersion): $($_.Exception.Message)") -Compress) + '}') }
+        if (-not $sb) { return }
+        # błąd nieterminujący wypisany poza sekcjami kolektora (np. przez moduł) wraca jako tekst – w strumieniu błędów sesji stacja wzięłaby go za błąd połączenia;
+        # JSON czeka na znacznik czasu serwera: znacznik dociera do stacji przed wielomegabajtowym JSON-em (różnica zegarów bez czasu przesyłu danych)
+        $held = New-Object System.Collections.ArrayList
+        & $sb @CArgs 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { '@@SRERR@@' + "$($_.CategoryInfo.Reason): $($_.Exception.Message)" }
+            elseif ($_ -is [string] -and $_.StartsWith('{')) { [void]$held.Add($_) }
+            elseif ($_ -is [string] -and $_.StartsWith('@@SRTIME@@')) { $_; $held.ToArray(); $held.Clear() }
+            else { $_ }
+        }
+        $held.ToArray()
+    }
     if ($Mode -eq 'Scan') {
         $json = $null
         $skip = $false
@@ -3376,27 +3735,6 @@ try {
         }
         if (-not $skip) { try {
             $so = New-PSSessionOption -OpenTimeout ([int]$Opt.ConnectTimeoutSec * 1000)
-            # Kolektor jest kompilowany na serwerze w try: błąd składni na starszym PowerShell (np. 4.0 na 2012 R2) daje czytelny
-            # błąd kolektora z wersją PowerShell, a nie „brak połączenia”
-            $boot = {
-                param([string]$Text, [object[]]$CArgs)
-                # PowerShell 2.0 (2008 R2 bez WMF): kolektor się nie skompiluje, a ConvertTo-Json poniżej nie istnieje – komunikat bez poleceń
-                if ($PSVersionTable.PSVersion.Major -lt 3) { return ('{"Fatal":"PowerShell ' + $PSVersionTable.PSVersion + ' na serwerze jest za stary – kolektor wymaga PowerShell 4.0 lub nowszego (WMF 5.1)"}') }
-                $sb = $null
-                try { $sb = [scriptblock]::Create($Text) }
-                catch { return ('{"Fatal":' + (ConvertTo-Json ("kolektor nie kompiluje się w PowerShell $($PSVersionTable.PSVersion): $($_.Exception.Message)") -Compress) + '}') }
-                if (-not $sb) { return }
-                # błąd nieterminujący wypisany poza sekcjami kolektora (np. przez moduł) wraca jako tekst – w strumieniu błędów sesji stacja wzięłaby go za błąd połączenia;
-                # JSON czeka na znacznik czasu serwera: znacznik dociera do stacji przed wielomegabajtowym JSON-em (różnica zegarów bez czasu przesyłu danych)
-                $held = New-Object System.Collections.ArrayList
-                & $sb @CArgs 2>&1 | ForEach-Object {
-                    if ($_ -is [System.Management.Automation.ErrorRecord]) { '@@SRERR@@' + "$($_.CategoryInfo.Reason): $($_.Exception.Message)" }
-                    elseif ($_ -is [string] -and $_.StartsWith('{')) { [void]$held.Add($_) }
-                    elseif ($_ -is [string] -and $_.StartsWith('@@SRTIME@@')) { $_; $held.ToArray(); $held.Clear() }
-                    else { $_ }
-                }
-                $held.ToArray()
-            }
             # bez ErrorAction Stop: błąd wypisany na serwerze nie przerywa odbioru danych; błędy połączenia rozpoznajemy po typie (Test-RemotingTransportError)
             $icErr = $null
             $ic = @{ ComputerName = $Target; ScriptBlock = $boot; ArgumentList = @($Opt.CollectorText, [object[]]$Opt.CollectorArgs); SessionOption = $so; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'icErr' }
@@ -3488,6 +3826,79 @@ try {
                 Write-SnapshotText $file ([pscustomobject]$mk | ConvertTo-Json -Depth 5 -Compress)
                 $res.SnapFile = $file
             } catch {}
+        }
+    }
+    elseif ($Mode -eq 'Health') {
+        # Weryfikacja stanu: lekki skrypt (Opt.HealthText) przez $boot – te same opcje sesji, poświadczenia, test portu i diagnoza niedostępności
+        # co skan; bez migawek. WinRmMs – czas od wywołania do znacznika czasu serwera minus czas samego sprawdzenia (zestawienie sesji i przesył)
+        $res.WinRmMs = $null; $res.TimeOffsetSec = $null; $res.Json = ''
+        $skip = $false
+        if ($Opt.Preflight) {
+            $tmo = [Math]::Min(3000, [int]$Opt.ConnectTimeoutSec * 1000)
+            $pf = Test-WinRmPort $Target $tmo
+            if ($pf -eq 'timeout') { $pf = Test-WinRmPort $Target $tmo }
+            if ($pf -eq 'timeout' -or $pf -eq 'refused') {
+                $res.Error = $(if ($pf -eq 'refused') { 'Port WinRM 5985 odrzuca połączenie (wstępny test portu).' } else { 'Port WinRM 5985 nie odpowiada (wstępny test portu, dwie próby).' })
+                $res.ErrorId = 'SrPreflight'
+                try { $res.Diag = Invoke-ConnectionDiagnostics -Target $Target -ErrorText $res.Error -ErrorId $res.ErrorId -Ports $Opt.DiagPorts -TimeoutMs $Opt.DiagTimeoutMs -CheckAd $true } catch { }
+                if ($res.Diag -and $res.Diag.Port5985 -eq 'open') { $res.Error = ''; $res.ErrorId = ''; $res.Diag = $null }
+                else { $skip = $true }
+            }
+        }
+        if (-not $skip) { try {
+            $so = New-PSSessionOption -OpenTimeout ([int]$Opt.ConnectTimeoutSec * 1000)
+            $icErr = $null
+            $ic = @{ ComputerName = $Target; ScriptBlock = $boot; ArgumentList = @($Opt.HealthText, [object[]]$Opt.HealthArgs); SessionOption = $so; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'icErr' }
+            if ($Opt.Credential) { $ic.Credential = $Opt.Credential }
+            $t0 = [DateTime]::UtcNow
+            $out = @(Invoke-Command @ic | ForEach-Object { if (-not $res.ReceivedUtc -and $_ -is [string] -and $_.StartsWith('@@SRTIME@@')) { $res.ReceivedUtc = [DateTime]::UtcNow }; $_ })
+            if (-not $res.ReceivedUtc) { $res.ReceivedUtc = [DateTime]::UtcNow }
+            $strs = @($out | Where-Object { $_ -is [string] })
+            $json = $strs | Where-Object { $_.StartsWith('{') } | Select-Object -Last 1
+            $mark = $strs | Where-Object { $_.StartsWith('@@SRTIME@@') } | Select-Object -Last 1
+            $remote = New-Object System.Collections.Generic.List[string]
+            foreach ($s in @($strs | Where-Object { $_.StartsWith('@@SRERR@@') })) { $remote.Add("Weryfikacja (poza sprawdzeniami): $($s.Substring(9))") }
+            $transport = $null
+            foreach ($e in @($icErr)) {
+                if (-not $e) { continue }
+                if (Test-RemotingTransportError $e) { if (-not $transport) { $transport = $e } }
+                else { $remote.Add("Sesja PowerShell na serwerze: $($e.CategoryInfo.Reason): $($e.Exception.Message)") }
+            }
+            if ($json) {
+                $d = $null
+                try { $d = $json | ConvertFrom-Json } catch { $res.Error = "Nie udało się odczytać wyniku weryfikacji: $($_.Exception.Message)"; $res.ErrorId = 'ParseError' }
+                if (-not $d) { }
+                elseif ($d.PSObject.Properties['Fatal']) { $res.Error = "$($d.Fatal)"; $res.ErrorId = 'CollectorFatal' }
+                else {
+                    # błędy spoza sprawdzeń trafiają do Errors wyniku (ustalenie Ostrzeżenie), sprawdzenie jest udane
+                    if ($transport) { $remote.Add("Połączenie po odebraniu danych: $($transport.Exception.Message)") }
+                    if ($remote.Count) { $d | Add-Member -NotePropertyName Errors -NotePropertyValue ([string[]]@(@($d.Errors | Where-Object { $_ }) + @($remote))) -Force; $json = ConvertTo-Json -InputObject $d -Depth 8 -Compress }
+                    $rs = 0.0; try { $rs = [double]$d.DurationSec } catch { }
+                    $res.WinRmMs = [int][Math]::Max(0, ($res.ReceivedUtc - $t0).TotalMilliseconds - $rs * 1000)
+                    if ($mark) { try { $cu = [datetime]::Parse($mark.Substring(10), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime(); $res.TimeOffsetSec = [math]::Round(($cu - $res.ReceivedUtc).TotalSeconds, 1) } catch { } }
+                    $res.Data = $d; $res.Json = $json; $res.Ok = $true
+                }
+            }
+            elseif ($transport) {
+                $res.Error = "$($transport.Exception.Message)"; $res.ErrorId = "$($transport.FullyQualifiedErrorId)"
+                $tx = $transport.Exception
+                if ($tx -and $tx.PSObject.Properties['ErrorCode'] -and $tx.ErrorCode) { try { $res.ErrorCode = '0x{0:X8}' -f [int]$tx.ErrorCode } catch {} }
+            }
+            elseif ($remote.Count) { $res.Error = "$($remote[0])"; $res.ErrorId = 'CollectorFatal' }
+            else { $res.Error = 'Serwer nie zwrócił danych.'; $res.ErrorId = 'NoData' }
+        } catch {
+            $res.Error = "$($_.Exception.Message)"
+            $res.ErrorId = "$($_.FullyQualifiedErrorId)"
+            $ex = $_.Exception
+            if ($ex -and $ex.PSObject.Properties['ErrorCode'] -and $ex.ErrorCode) { try { $res.ErrorCode = '0x{0:X8}' -f [int]$ex.ErrorCode } catch {} }
+        } }
+        if (-not $res.Ok -and $res.ErrorId -in 'CollectorFatal', 'ParseError', 'NoData') {
+            # serwer odpowiada (np. PowerShell 2.0, skrypt się nie skompilował) – diagnostyka sieci nic tu nie wniesie
+            $ci = Get-WinRmErrorInfo -Message $res.Error -ErrorId 'CollectorFatal'
+            $res.Diag = [pscustomobject]@{ Class = 'Remote'; Cause = "Serwer odpowiada, ale weryfikacja się nie powiodła: $(($res.Error -replace '\s+', ' ').Trim())"; Remedy = $ci.Remedy; Code = ''; Notes = ''; Ip = ''; Ptr = ''; Ping = $null; Ports = ''; AdFound = $null; AdEnabled = $null; AdLastLogonDays = $null; AdOS = ''; Checks = @(); DurationSec = 0 }
+        }
+        elseif (-not $res.Ok -and -not $res.Diag) {
+            try { $res.Diag = Invoke-ConnectionDiagnostics -Target $Target -ErrorText $res.Error -ErrorId $res.ErrorId -ErrorCode $res.ErrorCode -Ports $Opt.DiagPorts -TimeoutMs $Opt.DiagTimeoutMs -CheckAd $true } catch {}
         }
     }
     elseif ($Mode -eq 'Diag') {
@@ -3665,6 +4076,9 @@ $script:Headers = @{
     AutoStart = 'Przy starcie hosta'; ChainDepth = 'Głębokość łańcucha dysków'; OnSystemDrive = 'Na dysku systemowym hosta'; HvVmms = 'Usługa zarządzania Hyper-V'
     HvCpuLoad = 'Obciążenie CPU hiperwizora [%]'; HvVmReplicas = 'Repliki (Hyper-V Replica)'; HvClusterNodeCount = 'Liczba węzłów klastra'; HvVmId = 'Identyfikator maszyny'
     Truncated = 'Limit zdarzeń osiągnięty'; GroupSID = 'SID grupy'
+    # weryfikacja stanu serwerów (tabela, CSV, raport HTML)
+    WinRmMs = 'Odpowiedź WinRM [ms]'; AutoStopped = 'Usługi auto niedziałające'; KeyServices = 'Kluczowe usługi'; Ev1h = 'Zdarzenia 1 h (kryt./błędy/ostrz.)'; Ev24h = 'Zdarzenia 24 h (kryt./błędy/ostrz.)'
+    CpuPct = 'CPU [%]'; MemPct = 'RAM [%]'; MinFreePct = 'Min. wolne [%]'; Reboot = 'Restart oczekuje'; Checked = 'Sprawdzono'
     Role = 'Rola'; Product = 'Produkt'; Job = 'Zadanie'; LastResult = 'Ostatni wynik'; LastSuccess = 'Ostatnia udana'; SuccessAgeDays = 'Dni od udanej'
     GrowthGBDay = 'Ubywa [GB/dzień]'; FullInDays = 'Pełny za [dni]'; RunAgeDays = 'Dni od uruchomienia'; Runs = 'Uruchomienia'; Failures = 'Nieudane'; Target = 'Miejsce docelowe'
     # pola ze starszych migawek (wersja z sekcją Ochrona)
@@ -4104,6 +4518,14 @@ $script:SettingDefs = @(
     @{ Group = 'Hyper-V'; Key = 'VcpuRatioWarn';      Type = 'int'; Min = 1;  Max = 64;   Label = 'Host: vCPU działających maszyn na procesor logiczny – ostrzeżenie powyżej' }
     @{ Group = 'Hyper-V'; Key = 'HvHostMinFreeGB';    Type = 'int'; Min = 1;  Max = 512;  Label = 'Host: ostrzeżenie, gdy wolnej pamięci zostaje mniej niż [GB] (zamiast progu RAM %)' }
     @{ Group = 'Hyper-V'; Key = 'VmOffInfoDays';      Type = 'int'; Min = 1;  Max = 3650; Label = 'Maszyna wyłączona dłużej niż [dni] = prawdopodobnie wycofana (informacja zamiast ostrzeżenia)' }
+    @{ Group = 'Weryfikacja stanu'; Key = 'HealthErr1hWarn';   Type = 'int'; Min = 1;   Max = 1000000; Label = 'Błędy (System + Application) w ostatniej godzinie – ostrzeżenie od [liczba]' }
+    @{ Group = 'Weryfikacja stanu'; Key = 'HealthErr24hWarn';  Type = 'int'; Min = 1;   Max = 1000000; Label = 'Błędy w ostatnich 24 h – ostrzeżenie od [liczba]' }
+    @{ Group = 'Weryfikacja stanu'; Key = 'HealthWarn24hWarn'; Type = 'int'; Min = 1;   Max = 1000000; Label = 'Ostrzeżenia w ostatnich 24 h – ostrzeżenie od [liczba]' }
+    @{ Group = 'Weryfikacja stanu'; Key = 'HealthCpuWarnPct';  Type = 'int'; Min = 1;   Max = 100;     Label = 'CPU (średnia z 3 pomiarów) – ostrzeżenie od [%] (RAM, pamięć wirtualna, dyski i czas – progi z grupy „Progi: system i dyski”)' }
+    @{ Group = 'Weryfikacja stanu'; Key = 'HealthCertDays';    Type = 'int'; Min = 1;   Max = 365;     Label = 'Certyfikaty komputera – ostrzeżenie na [dni] przed wygaśnięciem' }
+    @{ Group = 'Weryfikacja stanu'; Key = 'HealthMaxEvents';   Type = 'int'; Min = 500; Max = 50000;   Label = 'Limit odczytywanych zdarzeń z 24 h (osobno System i Application)' }
+    @{ Group = 'Weryfikacja stanu'; Key = 'HealthTimeoutSec';  Type = 'int'; Min = 20;  Max = 600;     Label = 'Limit czasu sprawdzenia jednego serwera [s]' }
+    @{ Group = 'Weryfikacja stanu'; Key = 'HealthAutoMinutes'; Type = 'int'; Min = 0;   Max = 1440;    Label = 'Sprawdzaj wszystkie serwery automatycznie co [min] (0 = wyłączone; także pole „Auto co” w widoku)' }
     @{ Group = 'Diagnostyka i Active Directory'; Key = 'DiagTimeoutMs';  Type = 'int';  Min = 200; Max = 15000; Label = 'Diagnoza niedostępności: limit próby DNS/ping/portu [ms]' }
     @{ Group = 'Diagnostyka i Active Directory'; Key = 'DiagPorts';      Type = 'intlist';                      Label = 'Diagnoza niedostępności: sprawdzane porty TCP (jeden na linię)' }
     @{ Group = 'Diagnostyka i Active Directory'; Key = 'AdSearchBase';   Type = 'string';                       Label = '„Pobierz z AD”: jednostka organizacyjna (DN), puste = cała domena' }
@@ -5032,6 +5454,7 @@ function Update-StationClock {
     }
     if ($new -eq $script:StationOffset) { return }
     $script:StationOffset = $new
+    $script:HealthGen++   # weryfikacja stanu: różnice czasu z nową korektą (Get-HealthState)
     if ($new) { Write-Log "Zegar stacji różni się od większości serwerów o $(-$new) s – różnice czasu serwerów liczone względem mediany" 'WARN' 'Analiza' }
     foreach ($k in @($script:Data.Keys)) {
         $d = $script:Data[$k]
@@ -6209,13 +6632,16 @@ $script:MainXaml = @'
           <Border Grid.Column="1" Style="{StaticResource SegmentHost}" Margin="28,0,0,0" VerticalAlignment="Center">
             <StackPanel Orientation="Horizontal">
               <RadioButton x:Name="rbOverview" GroupName="view" IsChecked="True" ToolTip="Wszystkie serwery (Ctrl+1)">
-                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE80F;" FontSize="13" Margin="0,0,8,0"/><TextBlock Text="Wszystkie serwery"/></StackPanel>
+                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE80F;" FontSize="13" Margin="0,0,8,0"/><TextBlock x:Name="rbOverviewText" Text="Wszystkie serwery"/></StackPanel>
               </RadioButton>
               <RadioButton x:Name="rbVms" GroupName="view" ToolTip="Hosty i maszyny wirtualne Hyper-V ze wszystkich hostów (Ctrl+2)">
-                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8FD;" FontSize="13" Margin="0,0,8,0"/><TextBlock Text="Hyper-V"/></StackPanel>
+                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8FD;" FontSize="13" Margin="0,0,8,0"/><TextBlock x:Name="rbVmsText" Text="Hyper-V"/></StackPanel>
               </RadioButton>
               <RadioButton x:Name="rbServer" GroupName="view" ToolTip="Szczegóły wybranego serwera (Ctrl+3)">
-                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE9D9;" FontSize="13" Margin="0,0,8,0"/><TextBlock Text="Szczegóły serwera"/></StackPanel>
+                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE9D9;" FontSize="13" Margin="0,0,8,0"/><TextBlock x:Name="rbServerText" Text="Szczegóły serwera"/></StackPanel>
+              </RadioButton>
+              <RadioButton x:Name="rbHealth" GroupName="view" ToolTip="Weryfikacja stanu serwerów: czy usługi, zdarzenia, obciążenie i role są w porządku – szybkie sprawdzenie bez pełnego skanu (Ctrl+4)">
+                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE95E;" FontSize="13" Margin="0,0,8,0"/><TextBlock x:Name="rbHealthText" Text="Weryfikacja stanu"/></StackPanel>
               </RadioButton>
             </StackPanel>
           </Border>
@@ -6637,6 +7063,162 @@ $script:MainXaml = @'
               </DockPanel>
             </Grid>
           </Grid>
+
+          <!-- Widok: weryfikacja stanu serwerów (lekkie sprawdzenie bieżącego stanu przez WinRM, bez pełnego skanu i bez migawek) -->
+          <Grid x:Name="viewHealth" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="3*"/>
+              <RowDefinition Height="2*"/>
+            </Grid.RowDefinitions>
+            <DockPanel Grid.Row="0" Margin="0,0,0,14">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                <Button x:Name="btnHealthSel" Style="{StaticResource GhostButton}" Padding="10,7" ToolTip="Sprawdź serwery zaznaczone w tabeli poniżej (albo na liście serwerów po lewej)">
+                  <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE762;" FontSize="12" Margin="0,0,7,0"/><TextBlock Text="Sprawdź zaznaczone"/></StackPanel>
+                </Button>
+                <Button x:Name="btnHealthAll" Style="{StaticResource PrimaryButton}" Margin="8,0,0,0" ToolTip="Sprawdź stan wszystkich serwerów z listy – kilka sekund na serwer, równolegle, nie przerywa trwającego skanu">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="btnHealthAllIcon" Style="{StaticResource Glyph}" Text="&#xE95E;" FontSize="12" Margin="0,0,8,0" Foreground="White"/>
+                    <TextBlock x:Name="btnHealthAllText" Text="Sprawdź wszystkie"/>
+                  </StackPanel>
+                </Button>
+              </StackPanel>
+              <StackPanel VerticalAlignment="Center">
+                <TextBlock Text="Weryfikacja stanu serwerów" FontSize="16" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="txtHealthLast" Foreground="{StaticResource Faint}" FontSize="11.5" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+              </StackPanel>
+            </DockPanel>
+            <UniformGrid Grid.Row="1" Columns="5" Margin="0,0,0,14">
+              <Border Style="{StaticResource Card}" Margin="0,0,10,0" Padding="14,10">
+                <StackPanel><TextBlock Text="Sprawdzone" Style="{StaticResource TileLabelTip}"/><TextBlock x:Name="hChecked" Text="0" FontSize="24" FontWeight="SemiBold" Margin="0,2,0,0"/></StackPanel>
+              </Border>
+              <Border Style="{StaticResource Card}" Margin="0,0,10,0" Padding="14,10">
+                <StackPanel><TextBlock Text="OK" Style="{StaticResource TileLabelTip}"/><TextBlock x:Name="hOk" Text="0" FontSize="24" FontWeight="SemiBold" Foreground="#4FD1A1" Margin="0,2,0,0"/></StackPanel>
+              </Border>
+              <Border Style="{StaticResource Card}" Margin="0,0,10,0" Padding="14,10">
+                <StackPanel><TextBlock Text="Ostrzeżenie" Style="{StaticResource TileLabelTip}"/><TextBlock x:Name="hWarn" Text="0" FontSize="24" FontWeight="SemiBold" Foreground="#FFC46B" Margin="0,2,0,0"/></StackPanel>
+              </Border>
+              <Border Style="{StaticResource Card}" Margin="0,0,10,0" Padding="14,10">
+                <StackPanel><TextBlock Text="Krytyczny" Style="{StaticResource TileLabelTip}"/><TextBlock x:Name="hCrit" Text="0" FontSize="24" FontWeight="SemiBold" Margin="0,2,0,0"/></StackPanel>
+              </Border>
+              <Border Style="{StaticResource Card}" Padding="14,10">
+                <StackPanel><TextBlock Text="Nie sprawdzono" Style="{StaticResource TileLabelTip}"/><TextBlock x:Name="hNone" Text="0" FontSize="24" FontWeight="SemiBold" Foreground="#8791A5" Margin="0,2,0,0"/></StackPanel>
+              </Border>
+            </UniformGrid>
+            <!-- jak nagłówki pozostałych tabel: w wąskim oknie skraca się tytuł z podpowiedzią i pole filtru, przyciski zostają widoczne -->
+            <Grid Grid.Row="2" Margin="0,0,0,10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*" MinWidth="80" MaxWidth="220"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <DockPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                <TextBlock DockPanel.Dock="Left" Text="Serwery" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="txtHealthCount" DockPanel.Dock="Left" Foreground="{StaticResource Muted}" FontSize="12" Margin="10,0,0,0" VerticalAlignment="Bottom" Padding="0,0,0,1" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Text="zdarzenia: krytyczne / błędy / ostrzeżenia z System i Application; dwuklik otwiera serwer" Foreground="{StaticResource Faint}" FontSize="11.5" Margin="12,0,0,0" VerticalAlignment="Bottom" Padding="0,0,0,1" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+              </DockPanel>
+              <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Border Style="{StaticResource SegmentHost}" Margin="0,0,10,0">
+                  <StackPanel Orientation="Horizontal">
+                    <RadioButton x:Name="hfAll" GroupName="hf" Content="Wszystkie" IsChecked="True" Padding="10,4"/>
+                    <RadioButton x:Name="hfProblems" GroupName="hf" Content="Tylko problemy" Padding="10,4"/>
+                  </StackPanel>
+                </Border>
+                <CheckBox x:Name="chkHealthAuto" Content="Auto co" VerticalAlignment="Center" ToolTip="Sprawdzaj wszystkie serwery automatycznie co podaną liczbę minut (od końca poprzedniego sprawdzenia; pomijane, gdy sprawdzenie już trwa)"/>
+                <TextBox x:Name="txtHealthAutoMin" Width="42" TextAlignment="Center" Padding="4,4" Margin="6,0,6,0" ToolTip="Co ile minut (1–1440)"/>
+                <TextBlock Text="min" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+              </StackPanel>
+              <TextBox x:Name="txtHealthFilter" Grid.Column="2" Tag="Filtruj serwery (Ctrl+F)"/>
+              <StackPanel Grid.Column="3" Orientation="Horizontal">
+                <Button x:Name="btnHealthCsv" Style="{StaticResource GhostButton}" Margin="6,0,0,0" Padding="9,5" ToolTip="Eksport widocznych wierszy do CSV">
+                  <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE896;" FontSize="12" Margin="0,0,6,0"/><TextBlock Text="CSV"/></StackPanel>
+                </Button>
+                <Button x:Name="btnHealthHtml" Style="{StaticResource GhostButton}" Margin="2,0,0,0" Padding="9,5" ToolTip="Raport HTML widocznych serwerów: tabela stanu, ustalenia i szczegóły">
+                  <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8A5;" FontSize="12" Margin="0,0,6,0"/><TextBlock Text="HTML"/></StackPanel>
+                </Button>
+              </StackPanel>
+            </Grid>
+            <Border Grid.Row="3" Style="{StaticResource Card}" Padding="1">
+              <DataGrid x:Name="gridHealth" Style="{StaticResource DarkGrid}" AutoGenerateColumns="False">
+                <DataGrid.Columns>
+                  <DataGridTemplateColumn Header="Status" Width="136" SortMemberPath="Status" ClipboardContentBinding="{Binding Status}">
+                    <DataGridTemplateColumn.CellTemplate>
+                      <DataTemplate>
+                        <Border Background="{Binding _SevBg}" CornerRadius="9" Padding="8,2" HorizontalAlignment="Left">
+                          <StackPanel Orientation="Horizontal">
+                            <TextBlock Style="{StaticResource Glyph}" Text="{Binding _Icon}" FontSize="10" Foreground="{Binding _SevColor}" Margin="0,0,5,0"/>
+                            <TextBlock Text="{Binding Status}" Foreground="{Binding _SevColor}" FontSize="11.5" FontWeight="SemiBold"/>
+                          </StackPanel>
+                        </Border>
+                      </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                  </DataGridTemplateColumn>
+                  <DataGridTextColumn Header="Serwer" Binding="{Binding Server}" Width="120" SortMemberPath="Server"/>
+                  <DataGridTextColumn Header="WinRM [ms]" Binding="{Binding WinRmMs}" Width="88" SortMemberPath="WinRmMs"/>
+                  <DataGridTextColumn Header="Uptime [dni]" Binding="{Binding UptimeDays}" Width="90" SortMemberPath="UptimeDays"/>
+                  <DataGridTextColumn Header="Usługi auto" Binding="{Binding AutoStopped}" Width="86" SortMemberPath="AutoStopped"/>
+                  <DataGridTextColumn Header="Kluczowe usługi" Binding="{Binding KeyServices}" Width="170" SortMemberPath="KeyServices">
+                    <DataGridTextColumn.ElementStyle>
+                      <Style TargetType="TextBlock"><Setter Property="TextTrimming" Value="CharacterEllipsis"/><Setter Property="ToolTip" Value="{Binding KeyServices}"/></Style>
+                    </DataGridTextColumn.ElementStyle>
+                  </DataGridTextColumn>
+                  <DataGridTextColumn Header="Zdarzenia 1 h" Binding="{Binding Ev1h}" Width="98" SortMemberPath="Ev1h"/>
+                  <DataGridTextColumn Header="Zdarzenia 24 h" Binding="{Binding Ev24h}" Width="106" SortMemberPath="Ev24h"/>
+                  <DataGridTextColumn Header="CPU [%]" Binding="{Binding CpuPct}" Width="68" SortMemberPath="CpuPct"/>
+                  <DataGridTextColumn Header="RAM [%]" Binding="{Binding MemPct}" Width="70" SortMemberPath="MemPct"/>
+                  <DataGridTextColumn Header="Min. wolne [%]" Binding="{Binding MinFreePct}" Width="104" SortMemberPath="MinFreePct"/>
+                  <DataGridTextColumn Header="Restart" Binding="{Binding Reboot}" Width="66" SortMemberPath="Reboot"/>
+                  <DataGridTextColumn Header="Uwagi" Binding="{Binding Note}" Width="320" SortMemberPath="Note">
+                    <DataGridTextColumn.ElementStyle>
+                      <Style TargetType="TextBlock"><Setter Property="TextTrimming" Value="CharacterEllipsis"/><Setter Property="ToolTip" Value="{Binding Note}"/></Style>
+                    </DataGridTextColumn.ElementStyle>
+                  </DataGridTextColumn>
+                  <DataGridTextColumn Header="Sprawdzono" Binding="{Binding Checked}" Width="136" SortMemberPath="Checked"/>
+                </DataGrid.Columns>
+              </DataGrid>
+            </Border>
+            <Grid Grid.Row="4" Margin="0,12,0,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <Border Style="{StaticResource Card}" Padding="1" Margin="0,0,12,0">
+                <DockPanel>
+                  <TextBlock x:Name="txtHealthFindTitle" DockPanel.Dock="Top" Text="Ustalenia" FontWeight="SemiBold" Margin="12,8,12,6" TextTrimming="CharacterEllipsis"/>
+                  <Grid>
+                    <DataGrid x:Name="gridHealthFindings" Style="{StaticResource DarkGrid}" AutoGenerateColumns="False">
+                      <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="Poziom" Width="112" SortMemberPath="Rank" ClipboardContentBinding="{Binding Severity}">
+                          <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                              <Border Background="{Binding SevBg}" CornerRadius="9" Padding="9,2" HorizontalAlignment="Left">
+                                <TextBlock Text="{Binding Severity}" Foreground="{Binding SevColor}" FontSize="11.5" FontWeight="SemiBold"/>
+                              </Border>
+                            </DataTemplate>
+                          </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Obszar" Binding="{Binding Category}" Width="110" SortMemberPath="Category"/>
+                        <DataGridTextColumn Header="Opis" Binding="{Binding Message}" Width="*" SortMemberPath="Message">
+                          <DataGridTextColumn.ElementStyle>
+                            <Style TargetType="TextBlock"><Setter Property="TextTrimming" Value="CharacterEllipsis"/><Setter Property="ToolTip" Value="{Binding Message}"/></Style>
+                          </DataGridTextColumn.ElementStyle>
+                        </DataGridTextColumn>
+                      </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock x:Name="dHealthEmpty" Text="Zaznacz serwer w tabeli powyżej" Foreground="{StaticResource Muted}" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                  </Grid>
+                </DockPanel>
+              </Border>
+              <Border Grid.Column="1" Style="{StaticResource Card}" Padding="1">
+                <TextBox x:Name="dHealthDetail" IsReadOnly="True" TextWrapping="Wrap" BorderThickness="0" Background="Transparent"
+                         VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top" FontFamily="Consolas, Segoe UI" FontSize="12"
+                         Tag="Szczegóły zaznaczonego serwera: usługi, zdarzenia, procesy, dyski, role (można je stąd skopiować)"/>
+              </Border>
+            </Grid>
+          </Grid>
         </Grid>
         <StackPanel x:Name="toastHost" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,26,22"/>
       </Grid>
@@ -6730,7 +7312,7 @@ $script:MainXaml = @'
         <Ellipse x:Name="statusDot" Width="8" Height="8" Fill="#5EE3AE" VerticalAlignment="Center"/>
         <TextBlock x:Name="txtStatus" Grid.Column="1" Text="Gotowe" Margin="10,0,0,0" Foreground="#AEB6C4" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
         <ProgressBar x:Name="prg" Grid.Column="2" Width="200" Height="6" Margin="12,0" Maximum="100" VerticalAlignment="Center" Visibility="Collapsed"/>
-        <Button x:Name="btnCancelOps" Grid.Column="3" Style="{StaticResource DangerButton}" Padding="10,2" MinHeight="26" Visibility="Collapsed" ToolTip="Przerwij trwające operacje (skan, wczytywanie, diagnoza)"/>
+        <Button x:Name="btnCancelOps" Grid.Column="3" Style="{StaticResource DangerButton}" Padding="10,2" MinHeight="26" Visibility="Collapsed" ToolTip="Przerwij trwające operacje (skan, wczytywanie, diagnoza, weryfikacja stanu)"/>
         <TextBlock x:Name="txtLastScan" Grid.Column="4" Foreground="#7B8496" FontSize="12" VerticalAlignment="Center" Margin="12,0,4,0"/>
         <Button x:Name="btnLogToggle" Grid.Column="5" Style="{StaticResource GhostButton}" MinHeight="26" Padding="8,2" Margin="8,0,0,0" ToolTip="Dziennik operacji (Ctrl+L)">
           <StackPanel Orientation="Horizontal">
@@ -7769,7 +8351,7 @@ function Get-ServerFull([string]$Name, [switch]$NoCache) {
 $script:GridSort = @{}   # klucz tabeli (np. 'detail:Disks') -> lista @{ Path = właściwość; Desc = $true/$false }
 # kolumny z poziomem ważności sortujemy wg wagi, a nie alfabetycznie (rosnąco = najpierw najpoważniejsze)
 # Status w „Stan serwerów” i w historii skanów: bez połączenia jak krytyczny, OK przed pominiętymi i nieskanowanymi
-$script:SeverityOrder = @{ 'Krytyczny' = 0; 'Krytyczne' = 0; 'Krytyczna' = 0; 'Błąd' = 1; 'Ostrzeżenie' = 2; 'Uwaga' = 2; 'Ważna' = 2; 'Zalecenie' = 3; 'Info' = 3; 'Umiarkowana' = 3; 'OK' = 4; 'Niska' = 4; 'Brak połączenia' = 0; 'Limit czasu' = 1; 'Błąd zbierania danych' = 1; 'Pominięty' = 5; 'Nie skanowano' = 5 }
+$script:SeverityOrder = @{ 'Krytyczny' = 0; 'Krytyczne' = 0; 'Krytyczna' = 0; 'Błąd' = 1; 'Ostrzeżenie' = 2; 'Uwaga' = 2; 'Ważna' = 2; 'Zalecenie' = 3; 'Info' = 3; 'Umiarkowana' = 3; 'OK' = 4; 'Niska' = 4; 'Brak połączenia' = 0; 'Limit czasu' = 1; 'Błąd zbierania danych' = 1; 'Pominięty' = 5; 'Nie skanowano' = 5; 'Nie sprawdzono' = 5 }
 
 function Get-SortKeys($Rows, [string]$Path) {
     # Klucze sortowania całej kolumny (jedno wywołanie na kolumnę – wywołanie funkcji na każdą komórkę było za wolne):
@@ -8523,14 +9105,15 @@ function Select-Server([string]$Key, [string]$Section) {
 # a wynik – razem z zapisem migawki, parsowaniem JSON i diagnostyką niedostępności – przygotowuje wątek tła.
 # Wątek okna (timer) tylko odbiera gotowe obiekty, z budżetem czasu na takt, i odświeża widoki co ~1,5 s (rzadziej, gdy odświeżenie jest kosztowne).
 #   Remote – skan (do ThrottleLimit naraz), Local – wczytywanie migawek z dysku (kilka wątków),
-#   Aux – diagnoza na żądanie i dane CVE (mała osobna pula: nie czekają w kolejce za setkami zadań skanu).
+#   Aux – diagnoza na żądanie i dane CVE (mała osobna pula: nie czekają w kolejce za setkami zadań skanu),
+#   Health – weryfikacja stanu (osobna pula: nie czeka za skanem i nie zabiera mu miejsc w puli Remote).
 $script:Ops       = New-Object System.Collections.ArrayList
-$script:Pools     = @{ Remote = $null; Local = $null; Aux = $null }
+$script:Pools     = @{ Remote = $null; Local = $null; Aux = $null; Health = $null }
 $script:Abandoned = New-Object System.Collections.ArrayList
 $script:AbandonAfterSec = 15
 $script:OpId      = 0
 $script:InTick    = $false
-$script:UiDirty   = @{ List = $false; Overview = $false; Vms = $false; Detail = $false }
+$script:UiDirty   = @{ List = $false; Overview = $false; Vms = $false; Detail = $false; Health = $false }
 $script:LastUiRefresh = [Diagnostics.Stopwatch]::StartNew()
 $script:UiRefreshMs = 1500     # odstęp odświeżania widoków w trakcie operacji – rośnie z kosztem odświeżenia (Invoke-UiRefresh)
 $script:CredProbe = $false     # skan z hasłem niesprawdzonym w domenie: 2 serwery naraz, aż któryś przyjmie poświadczenia (Get-EnginePool)
@@ -8545,8 +9128,9 @@ function New-EnginePool([int]$Max) {
     $pool
 }
 function Get-EnginePool([string]$Kind) {
-    $max = switch ($Kind) { 'Local' { [Math]::Max(2, [Math]::Min(6, [Environment]::ProcessorCount)) } 'Aux' { [Math]::Max(2, [Math]::Min(8, [int]$Config.ThrottleLimit)) } default { [int]$Config.ThrottleLimit } }
+    $max = switch ($Kind) { 'Local' { [Math]::Max(2, [Math]::Min(6, [Environment]::ProcessorCount)) } 'Aux' { [Math]::Max(2, [Math]::Min(8, [int]$Config.ThrottleLimit)) } 'Health' { [Math]::Max(2, [Math]::Min(50, [int]$Config.ThrottleLimit)) } default { [int]$Config.ThrottleLimit } }
     if ($Kind -eq 'Remote' -and $script:CredProbe) { $max = [Math]::Min($max, 2) }   # ochrona konta (Start-Scan, Complete-CredProbe)
+    if ($Kind -eq 'Health' -and $script:Cred -and $script:CredVerified -ne $true) { $max = [Math]::Min($max, 2) }   # to samo dla weryfikacji stanu (Receive-HealthResult)
     # zadanie porzucone (zawieszone wywołanie WinRM/LDAP/DNS) nadal zajmuje miejsce w puli – limit rośnie o ich liczbę (najwyżej dwukrotnie)
     $max += [Math]::Min($max, @($script:Abandoned | Where-Object { $_.Pool -eq $Kind }).Count)
     if (-not $script:Pools[$Kind]) { $script:Pools[$Kind] = New-EnginePool $max }
@@ -8703,6 +9287,7 @@ function Invoke-UiRefresh {
         if ($script:UiDirty.Overview -and $ui.viewOverview.Visibility -eq 'Visible') { Update-Overview; $script:UiDirty.Overview = $false }
         if ($script:UiDirty.Vms -and $ui.viewVms.Visibility -eq 'Visible') { Update-VmView; $script:UiDirty.Vms = $false }
         if ($script:UiDirty.Detail -and $ui.viewServer.Visibility -eq 'Visible') { Show-ServerDetail $script:CurrentServer; $script:UiDirty.Detail = $false }
+        if ($script:UiDirty.Health -and $ui.viewHealth.Visibility -eq 'Visible') { Update-HealthView; $script:UiDirty.Health = $false }
     } catch { Write-Log "Błąd odświeżania widoku: $($_.Exception.Message) [linia $($_.InvocationInfo.ScriptLineNumber)]" 'ERROR' 'Program' }
     finally { $script:UiRefreshMs = [Math]::Min(15000, [Math]::Max(1500, 3 * $refreshSw.ElapsedMilliseconds)); $script:LastUiRefresh.Restart() }
 }
@@ -9778,6 +10363,468 @@ h2.cl{border-top:1px solid var(--line);padding-top:18px}
 }
 #endregion
 
+#region ── Weryfikacja stanu serwerów: uruchamianie, ocena, widok, eksport ──────
+# Lekkie sprawdzenie bieżącego stanu ($HealthCollector, kilka sekund na serwer) – osobna operacja silnika z własną pulą wątków (Health), więc
+# nie czeka za pełnym skanem i go nie zakłóca. Wynik każdego serwera jest w pamięci i w Cache\health_last.json (ostatnie sprawdzenie widać po
+# ponownym uruchomieniu); bez migawek, dziennika dostępności i wpływu na analizę skanów. Status i ustalenia ocenia stacja wg progów z Ustawień.
+$script:Health     = @{}   # nazwa serwera z listy → wynik ostatniego sprawdzenia
+$script:HealthGen  = 0     # zmiana progów albo wyciszeń – ocena od nowa (ocena jest zapamiętywana w wyniku, Get-HealthState)
+$script:HealthBusy = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # serwery w trwającym sprawdzeniu
+$script:HealthAutoNext = $null   # następne sprawdzenie automatyczne (UTC); $null – wyłączone
+$script:HealthLastRun  = ''      # koniec ostatniego sprawdzenia w tej sesji
+$script:HealthMeta = @{
+    'Krytyczny'      = @{ C = '#FF6B78'; B = '#2EFF5C6C'; I = 'EA39'; F = 'crit' }
+    'Ostrzeżenie'    = @{ C = '#FFC15E'; B = '#2EFFB547'; I = 'E7BA'; F = 'warn' }
+    'OK'             = @{ C = '#4FD1A1'; B = '#264FD1A1'; I = 'E930'; F = '' }
+    'Nie sprawdzono' = @{ C = '#8791A5'; B = '#1E252F'; I = 'E9CE'; F = 'muted' }
+    'Pominięty'      = @{ C = '#8791A5'; B = '#1E252F'; I = 'E738'; F = 'muted' }
+}
+function Get-HealthCacheFile { Join-Path $Config.CacheDir 'health_last.json' }
+function Format-HealthUptime($Hours) { if ($null -eq $Hours -or "$Hours" -eq '') { '?' } elseif ([double]$Hours -lt 48) { "$([math]::Round([double]$Hours, 1)) h" } else { "$([math]::Round([double]$Hours / 24, 1)) dni" } }
+function Get-HealthStoppedServices($D, $C) {
+    # Usługi automatyczne niedziałające po odfiltrowaniu (jak w analizie skanu): lista pomijanych (Ustawienia → Listy), start wyzwalany zdarzeniem
+    # zakończony kodem 0 albo 1077 (usługa sama kończy pracę) oraz opóźniony start w pierwszych 10 minutach po uruchomieniu (jeszcze nie ruszyła)
+    @(foreach ($s in @($D.AutoStopped)) {
+        if (-not $s) { continue }
+        $skip = $false
+        foreach ($p in @($C.IgnoredStoppedServices)) { if ("$($s.Name)" -like $p) { $skip = $true; break } }
+        if ($skip -or ($s.Trigger -and "$($s.ExitCode)" -in '0', '1077') -or ($s.Delayed -and "$($D.UptimeHours)" -ne '' -and [double]$D.UptimeHours -lt (10 / 60))) { continue }
+        $s
+    })
+}
+function Get-HealthExitNote([string]$Code) { switch -regex ($Code) { '^0?$' { '' } '^1067$' { ' – proces usługi zakończył się nieoczekiwanie (kod 1067)' } '^1066/' { " – usługa zgłosiła własny błąd (kod $Code)" } '^1077$' { ' – nie była uruchamiana od startu systemu (kod 1077)' } default { " (kod wyjścia $Code)" } } }
+function Get-HealthFindings($H, $C, [double]$StationOffset = 0) {
+    # Ocena wyniku weryfikacji: ustalenia (poziom, obszar, opis). $C – progi ($Config), $StationOffset – korekta zegara stacji (mediana serwerów,
+    # Update-StationClock), jak w analizie skanu. Bez stanu programu, więc da się ją sprawdzić osobno.
+    # Opisy bez przykładowych treści zdarzeń i nazw procesów (są w szczegółach) – wyciszenie ustalenia działa także przy kolejnych sprawdzeniach
+    $f = New-Object System.Collections.Generic.List[object]
+    function F([string]$Sev, [string]$Area, [string]$Text) { $f.Add([pscustomobject]@{ Severity = $Sev; Area = $Area; Text = $Text }) }
+    if (-not $H) { return }
+    if (-not $H.Ok) {
+        $cause = if ("$($H.DiagCause)") { "$($H.DiagCause)" } else { Get-ShortText "$($H.Error)" 200 }
+        if ("$($H.ErrorId)" -eq 'SrTimeout') { F 'Krytyczny' 'Łączność' 'Sprawdzenie nie zakończyło się w limicie czasu – serwer odpowiada bardzo wolno albo WinRM się zawiesił' }
+        elseif ("$($H.DiagClass)" -eq 'Remote') { F 'Ostrzeżenie' 'Łączność' $(if ("$($H.DiagCause)") { "$($H.DiagCause)" } else { "Serwer odpowiada, ale weryfikacja się nie powiodła: $cause" }) }
+        else { F 'Krytyczny' 'Łączność' "Brak połączenia: $cause" }
+        return $f.ToArray()
+    }
+    $d = $H.Data
+    if (-not $d) { F 'Ostrzeżenie' 'Weryfikacja' 'Serwer nie zwrócił wyniku weryfikacji'; return $f.ToArray() }
+    $isHv = [bool]($d.HyperV -or @($d.KeyServices | Where-Object { $_ -and "$($_.Name)" -eq 'vmms' }).Count)
+    $al = @($d.Alarms | Where-Object { $_ })
+    $alarmText = { param($Rows) (@($Rows | ForEach-Object { "$($_.Source) $($_.Id)" }) -join ', ') }
+    # stabilność: nieoczekiwane wyłączenie (Kernel-Power 41, EventLog 6008) i BSOD (BugCheck 1001) w ciągu doby
+    $unexp = @($al | Where-Object { ("$($_.Source)" -eq 'Microsoft-Windows-Kernel-Power' -and [int]$_.Id -eq 41) -or ("$($_.Source)" -eq 'EventLog' -and [int]$_.Id -eq 6008) })
+    if ($unexp.Count) { F 'Krytyczny' 'Stabilność' "Nieoczekiwane wyłączenie lub reset w ciągu 24 h ($(& $alarmText $unexp)), ostatnio $(@($unexp | Sort-Object Last -Descending)[0].Last)" }
+    $bsod = @($al | Where-Object { [int]$_.Id -eq 1001 })
+    if ($bsod.Count) { F 'Krytyczny' 'Stabilność' "Awaria systemu (BSOD, BugCheck 1001) w ciągu 24 h: $([int](@($bsod | Measure-Object Count -Sum).Sum)), ostatnio $(@($bsod | Sort-Object Last -Descending)[0].Last)" }
+    # zdarzenia: sumy System + Application
+    $ev = @($d.Events | Where-Object { $_ })
+    $sum = @{ C1 = 0; E1 = 0; W1 = 0; C24 = 0; E24 = 0; W24 = 0 }
+    foreach ($l in $ev) { foreach ($k in @($sum.Keys)) { $sum[$k] += [int]$l.$k } }
+    if ($sum.C1) {
+        $tc = @($ev | ForEach-Object { @($_.Top) } | Where-Object { $_ -and [int]$_.Level -le 1 } | Sort-Object { [int]$_.Count } -Descending)[0]
+        F 'Krytyczny' 'Zdarzenia' "Zdarzenia krytyczne w ostatniej godzinie: $($sum.C1)$(if ($tc) { " – $($tc.Source) (ID $($tc.Id))" })"
+    }
+    # kluczowe usługi ról
+    $keyNames = @($d.KeyServices | Where-Object { $_ } | ForEach-Object { "$($_.Name)" })
+    foreach ($k in @($d.KeyServices | Where-Object { $_ -and "$($_.State)" -ne 'Running' })) { F $(if ("$($k.Sev)" -eq 'warn') { 'Ostrzeżenie' } else { 'Krytyczny' }) 'Usługi' "Kluczowa usługa roli $($k.Role) nie działa: $($k.DisplayName) ($($k.Name)), stan $($k.State)" }
+    # dyski (lokalne wolumeny i CSV, których właścicielem jest ten węzeł); duży wolumen z co najmniej DiskMinFreeGB wolnego – ostrzeżenie zamiast krytycznego
+    foreach ($v in @($d.Volumes | Where-Object { $_ -and "$($_.FreePct)" -ne '' })) {
+        $p = [double]$v.FreePct
+        $big = [int]$C.DiskMinFreeGB -gt 0 -and [double]$v.FreeGB -ge [int]$C.DiskMinFreeGB
+        $txt = "Mało miejsca na dysku $($v.Drive)$(if ("$($v.Label)") { " ($($v.Label))" }): $p% wolnego ($($v.FreeGB) z $($v.SizeGB) GB)"
+        if ($p -lt [int]$C.DiskCritPct -and -not $big) { F 'Krytyczny' 'Dyski' $txt }
+        elseif ($p -lt [int]$C.DiskWarnPct -or $p -lt [int]$C.DiskCritPct) { F 'Ostrzeżenie' 'Dyski' $txt }
+    }
+    foreach ($x in @($d.PhysicalDisksBad | Where-Object { $_ })) { F $(if ("$($x.Health)" -eq 'Unhealthy') { 'Krytyczny' } else { 'Ostrzeżenie' }) 'Dyski' "Dysk fizyczny w stanie $($x.Health): $($x.Name)$(if ("$($x.Serial)") { ", nr ser. $($x.Serial)" })$(if ("$($x.Status)") { " ($($x.Status))" })" }
+    # klaster i maszyny wirtualne
+    $cl = $d.Cluster
+    if ($cl) {
+        $cn = if ("$($cl.Name)") { " $($cl.Name)" } else { '' }
+        foreach ($x in @($cl.NodesBad | Where-Object { $_ })) { F $(if ("$($x.State)" -eq 'Down') { 'Krytyczny' } else { 'Ostrzeżenie' }) 'Klaster' "Węzeł klastra$cn w stanie $($x.State): $($x.Name)" }
+        foreach ($x in @($cl.CsvBad | Where-Object { $_ })) { F 'Krytyczny' 'Klaster' "Wolumen CSV klastra$cn nie jest Online: $($x.Name) ($($x.State)$(if ("$($x.Owner)") { ", właściciel $($x.Owner)" }))" }
+        foreach ($x in @($cl.GroupsBad | Where-Object { $_ })) { F $(if ("$($x.State)" -eq 'Failed') { 'Krytyczny' } else { 'Ostrzeżenie' }) 'Klaster' "Rola klastra$cn w stanie $($x.State): $($x.Name)$(if ("$($x.Type)") { " ($($x.Type))" })" }
+    }
+    foreach ($x in @($d.HyperV.Bad | Where-Object { $_ })) { F $(if ("$($x.Sev)" -eq 'crit') { 'Krytyczny' } else { 'Ostrzeżenie' }) 'Hyper-V' "Maszyna wirtualna $($x.Name) $($x.Why)" }
+    # kontroler domeny
+    $dc = $d.Dc
+    if ($dc) {
+        foreach ($x in @($dc.ReplFailures | Where-Object { $_ })) { F 'Krytyczny' 'Active Directory' "Replikacja AD z $($x.Partner) nie działa: błędów z rzędu $($x.Count)$(if ("$($x.First)") { " od $($x.First)" }), kod $($x.LastError)" }
+        if ("$($dc.SysvolReady)" -eq '0') { F 'Krytyczny' 'Active Directory' 'SysvolReady = 0 – kontroler domeny nie udostępnia SYSVOL ani NETLOGON (zasady grupy i skrypty logowania)' }
+        else { foreach ($x in 'Sysvol', 'Netlogon') { if ($null -ne $dc.$x -and -not $dc.$x) { F 'Krytyczny' 'Active Directory' "Kontroler domeny nie udostępnia udziału $($x.ToUpperInvariant())" } } }
+        if ([int]$dc.DsErrors) { F 'Ostrzeżenie' 'Active Directory' "Błędy w dzienniku Directory Service w ciągu 24 h: $([int]$dc.DsErrors)" }
+        if ([int]$dc.DfsrErrors) { F 'Ostrzeżenie' 'Active Directory' "Błędy w dzienniku DFS Replication (SYSVOL) w ciągu 24 h: $([int]$dc.DfsrErrors)" }
+    }
+    # błędy sprawdzeń (połączenie działa, padło jedno sprawdzenie)
+    foreach ($e in @($d.Errors | Where-Object { $_ })) { F 'Ostrzeżenie' 'Weryfikacja' "Nie udało się sprawdzić – $e" }
+    # usługi automatyczne (bez kluczowych – te wyżej)
+    foreach ($s in @(Get-HealthStoppedServices $d $C | Where-Object { $keyNames -notcontains "$($_.Name)" })) { F 'Ostrzeżenie' 'Usługi' "Usługa automatyczna nie działa: $($s.DisplayName) ($($s.Name))$(Get-HealthExitNote "$($s.ExitCode)")" }
+    # dużo zdarzeń
+    if ($sum.E1 -ge [int]$C.HealthErr1hWarn) { F 'Ostrzeżenie' 'Zdarzenia' "Dużo błędów w dziennikach System i Application w ostatniej godzinie: $($sum.E1) (próg $($C.HealthErr1hWarn))" }
+    if ($sum.E24 -ge [int]$C.HealthErr24hWarn) { F 'Ostrzeżenie' 'Zdarzenia' "Dużo błędów w dziennikach System i Application w ciągu 24 h: $($sum.E24) (próg $($C.HealthErr24hWarn))" }
+    if ($sum.W24 -ge [int]$C.HealthWarn24hWarn) { F 'Ostrzeżenie' 'Zdarzenia' "Dużo ostrzeżeń w dziennikach System i Application w ciągu 24 h: $($sum.W24) (próg $($C.HealthWarn24hWarn))" }
+    # zdarzenia alarmowe z doby: dysk, NTFS, sprzęt (WHEA), awarie usług
+    $kind = @{ 'disk' = 'Błędy dysku'; 'ntfs' = 'Błędy systemu plików NTFS'; 'microsoft-windows-ntfs' = 'Błędy systemu plików NTFS'; 'microsoft-windows-whea-logger' = 'Błędy sprzętowe (WHEA)'; 'service control manager' = 'Awaria usługi' }
+    foreach ($a in @($al | Where-Object { $kind.ContainsKey("$($_.Source)".ToLowerInvariant()) })) { F 'Ostrzeżenie' 'Zdarzenia' "$($kind["$($a.Source)".ToLowerInvariant()]) ($($a.Source) $($a.Id)) w ciągu 24 h: $($a.Count), ostatnio $($a.Last)" }
+    # obciążenie
+    if ("$($d.CpuPct)" -ne '' -and [int]$d.CpuPct -ge [int]$C.HealthCpuWarnPct) { F 'Ostrzeżenie' 'Wydajność' "Wysokie obciążenie CPU: $($d.CpuPct)% (średnia z pomiarów, próg $($C.HealthCpuWarnPct)%)" }
+    # host Hyper-V: zajęty RAM to pamięć maszyn – liczy się zapas wolnej pamięci (jak w analizie skanu)
+    if ($isHv) { if ("$($d.RamFreeGB)" -ne '' -and [double]$d.RamFreeGB -lt [int]$C.HvHostMinFreeGB) { F 'Ostrzeżenie' 'Wydajność' "Mało wolnej pamięci na hoście Hyper-V: $($d.RamFreeGB) GB (próg $($C.HvHostMinFreeGB) GB)" } }
+    elseif ("$($d.RamPct)" -ne '' -and [int]$d.RamPct -ge [int]$C.RamWarnPct) { F 'Ostrzeżenie' 'Wydajność' "Wysokie użycie RAM: $($d.RamPct)% (próg $($C.RamWarnPct)%)" }
+    if ("$($d.CommitPct)" -ne '' -and [int]$d.CommitPct -ge [int]$C.CommitWarnPct) { F 'Ostrzeżenie' 'Wydajność' "Wysokie użycie pamięci wirtualnej (commit): $($d.CommitPct)% (próg $($C.CommitWarnPct)%)" }
+    # restart, certyfikaty, karty sieciowe, czas, IIS
+    if (@($d.PendingReboot | Where-Object { $_ }).Count) { F 'Ostrzeżenie' 'System' "Oczekuje na restart: $(@($d.PendingReboot | Where-Object { $_ }) -join ', ')" }
+    foreach ($x in @($d.Certs | Where-Object { $_ })) { F 'Ostrzeżenie' 'Certyfikaty' $(if ([int]$x.DaysLeft -lt 0) { "Certyfikat komputera wygasł $(-[int]$x.DaysLeft) dni temu: $($x.Subject) (ważny do $($x.NotAfter))" } else { "Certyfikat komputera wygasa za $([int]$x.DaysLeft) dni: $($x.Subject) (ważny do $($x.NotAfter))" }) }
+    $upEver = @($H.UpEver | Where-Object { $_ })
+    foreach ($x in @($d.Adapters | Where-Object { $_ -and "$($_.Status)" -notin 'Up', 'Disabled' })) {
+        $used = [bool]$x.Configured -or ($upEver -contains "$($x.Name)")
+        if ($used) { F 'Ostrzeżenie' 'Sieć' "Karta sieciowa nie działa: $($x.Name) ($($x.Description)), stan $($x.Status)$(if ($x.Configured) { ' – ma ręcznie ustawiony adres IP' } else { ' – działała przy poprzednim sprawdzeniu' })" }
+        else { F 'Info' 'Sieć' "Karta sieciowa rozłączona (prawdopodobnie nieużywany port): $($x.Name) ($($x.Description)), stan $($x.Status)" }
+    }
+    if ("$($H.TimeOffsetSec)" -ne '') {
+        $o = [math]::Round([double]$H.TimeOffsetSec - $StationOffset, 1); $ot = "$(if ($o -gt 0) { '+' })$o s$(if ($StationOffset) { " po uwzględnieniu przesunięcia zegara stacji o $StationOffset s" })"
+        if ([math]::Abs($o) -ge [int]$C.TimeSkewCritSec) { F 'Krytyczny' 'Czas' "Różnica czasu względem stacji: $ot (Kerberos toleruje domyślnie 300 s)" }
+        elseif ([math]::Abs($o) -ge [int]$C.TimeSkewWarnSec) { F 'Ostrzeżenie' 'Czas' "Różnica czasu względem stacji: $ot (próg $($C.TimeSkewWarnSec) s)" }
+    }
+    foreach ($x in @($d.Iis | Where-Object { $_ })) { F 'Ostrzeżenie' 'Usługi' "IIS: $("$($x.Type)".ToLowerInvariant()) $($x.Name) zatrzymana, a uruchamia się automatycznie (stan $($x.State))" }
+    # informacje (bez wpływu na status)
+    if ("$($d.UptimeHours)" -ne '' -and [double]$d.UptimeHours -lt 24) { F 'Info' 'System' "Serwer uruchomiony ponownie $(Format-HealthUptime $d.UptimeHours) temu (ostatni start $($d.LastBoot))" }
+    if ([int]$d.PendingFileRename) { F 'Info' 'System' "Oczekujące operacje na plikach przy restarcie (PendingFileRenameOperations): $([int]$d.PendingFileRename) – zwykle po instalacji albo aktualizacji programu; nie zmienia statusu" }
+    foreach ($l in @($ev | Where-Object { $_.Capped })) { F 'Info' 'Zdarzenia' "Dziennik $($l.Log): osiągnięto limit $($l.Read) zdarzeń – liczniki z 24 h obejmują ostatnie $($l.CoveredHours) h" }
+    $f.ToArray()
+}
+function Get-HealthState([string]$Name) {
+    # Status i ustalenia serwera (problemy w formacie New-Issue: wyciszanie, menu, kolory); zapamiętane w wyniku do zmiany progów lub wyciszeń
+    $h = $script:Health[$Name]
+    if (-not $h) { return $null }
+    $c = $h.PSObject.Properties['_Eval']
+    if ($c -and $c.Value -and $h._Gen -eq $script:HealthGen) { return $c.Value }
+    $iss = @(foreach ($x in @(Get-HealthFindings $h $Config ([double]$script:StationOffset))) { $i = New-Issue $Name $x.Severity $x.Area $x.Text 'Health'; if (Test-IssueIgnored $Name $i.IssueKey) { $i.Ignored = $true; $i.Flag = 'muted' }; $i })
+    $act = @($iss | Where-Object { -not $_.Ignored })
+    $st = if (@($act | Where-Object { $_.Rank -eq 0 }).Count) { 'Krytyczny' } elseif (@($act | Where-Object { $_.Rank -eq 1 }).Count) { 'Ostrzeżenie' } else { 'OK' }
+    $iss = @(@($act | Where-Object { $_.Rank -eq 0 }) + @($act | Where-Object { $_.Rank -eq 1 }) + @($act | Where-Object { $_.Rank -ge 2 }) + @($iss | Where-Object { $_.Ignored }))   # kolejność ustaleń w poziomie zostaje (Sort-Object w 5.1 nie jest stabilny)
+    $ev = [pscustomobject]@{ Status = $st; Issues = [object[]]$iss; Stopped = $(if ($h.Ok -and $h.Data -and $null -ne $h.Data.AutoStopped) { @(Get-HealthStoppedServices $h.Data $Config).Count } else { $null }) }
+    $h | Add-Member -NotePropertyName _Eval -NotePropertyValue $ev -Force
+    $h | Add-Member -NotePropertyName _Gen -NotePropertyValue $script:HealthGen -Force
+    $ev
+}
+function Format-HealthDetail($H, $C) {
+    # Panel szczegółów (i raport HTML): pełne listy z ostatniego sprawdzenia – tekst do zaznaczenia i skopiowania
+    if (-not $H) { return 'Serwer nie był jeszcze sprawdzany – zaznacz go i kliknij „Sprawdź zaznaczone” albo prawy klik → Sprawdź stan.' }
+    $buf = New-Object System.Collections.Generic.List[string]   # nazwa inna niż pętle ($lg): zmienne nie rozróżniają wielkości liter
+    $sec = { param([string]$Title, $Lines) $Lines = @($Lines | Where-Object { "$_" }); if ($Lines.Count) { $buf.Add(''); $buf.Add($Title); foreach ($x in $Lines) { $buf.Add("  • $x") } } }
+    $buf.Add("$(Get-DisplayName $H.Name) – sprawdzono $($H.CheckedAt)$(if ("$($H.DurationSec)" -ne '') { ", czas $($H.DurationSec) s" })$(if ("$($H.WinRmMs)" -ne '') { ", odpowiedź WinRM $($H.WinRmMs) ms" })")
+    if (-not $H.Ok) {
+        $buf.Add("Brak wyniku: $(if ("$($H.DiagCause)") { $H.DiagCause } else { $H.Error })")
+        if ("$($H.DiagRemedy)") { $buf.Add("Zalecenie: $($H.DiagRemedy)") }
+        if ("$($H.Error)" -and "$($H.DiagCause)") { $buf.Add("Błąd: $(Get-ShortText $H.Error 400)") }
+        $buf.Add('Szczegóły próby połączenia: prawy klik → Diagnozuj połączenie.')
+        return ($buf -join [Environment]::NewLine)
+    }
+    $d = $H.Data
+    $buf.Add("System: $($d.OS) $($d.Build)$(if ("$($d.Model)") { " · $($d.Model)" }) · ostatni start $($d.LastBoot) (uptime $(Format-HealthUptime $d.UptimeHours))$(if ("$($d.PSVersion)") { " · PowerShell $($d.PSVersion)" })")
+    $buf.Add("CPU $($d.CpuPct)%$(if (@($d.CpuSamples).Count) { " (pomiary: $(@($d.CpuSamples) -join ', '))" } elseif ("$($d.CpuSource)") { " ($($d.CpuSource))" }) · RAM $($d.RamPct)% (wolne $($d.RamFreeGB) z $($d.RamGB) GB) · pamięć wirtualna $($d.CommitPct)%$(if ("$($H.TimeOffsetSec)" -ne '') { " · różnica czasu $(if ([double]$H.TimeOffsetSec -gt 0) { '+' })$($H.TimeOffsetSec) s" })")
+    if (@($d.Roles | Where-Object { $_ }).Count) { $buf.Add("Role: $(@($d.Roles | Where-Object { $_ }) -join ', ')") }
+    $stop = @(Get-HealthStoppedServices $d $C)
+    $all = @($d.AutoStopped | Where-Object { $_ })
+    & $sec "Usługi automatyczne niedziałające ($($stop.Count)$(if ($all.Count -gt $stop.Count) { "; pominięte wg listy i startu wyzwalanego: $($all.Count - $stop.Count)" })):" @($stop | ForEach-Object { "$($_.DisplayName) ($($_.Name)) – $($_.State)$(Get-HealthExitNote "$($_.ExitCode)")$(if ($_.Delayed) { ' [opóźniony start]' })$(if ($_.Trigger) { ' [start wyzwalany]' })" })
+    & $sec 'Kluczowe usługi ról:' @($d.KeyServices | Where-Object { $_ } | ForEach-Object { "$($_.Role): $($_.DisplayName) ($($_.Name)) – $($_.State)" })
+    $ev = @($d.Events | Where-Object { $_ })
+    & $sec 'Zdarzenia (krytyczne / błędy / ostrzeżenia):' @($ev | ForEach-Object { "$($_.Log): 1 h $($_.C1)/$($_.E1)/$($_.W1) · 24 h $($_.C24)/$($_.E24)/$($_.W24) (odczytano $($_.Read)$(if ($_.Capped) { "; limit – dane z ostatnich $($_.CoveredHours) h" }))" })
+    & $sec 'Najczęstsze zdarzenia z 24 h:' @(foreach ($lg in $ev) { foreach ($t in @($lg.Top | Where-Object { $_ })) { "$($lg.Log): $($t.Source) (ID $($t.Id), $(switch ([int]$t.Level) { 1 { 'krytyczne' } 2 { 'błąd' } default { 'ostrzeżenie' } })) ×$($t.Count), ostatnio $($t.Last)$(if ("$($t.Message)") { " – $($t.Message)" })" } })
+    & $sec 'Zdarzenia alarmowe z 24 h (dysk, NTFS, WHEA, wyłączenia, BSOD, awarie usług):' @($d.Alarms | Where-Object { $_ } | ForEach-Object { "$($_.Source) $($_.Id) ×$($_.Count), ostatnio $($_.Last)$(if ("$($_.Message)") { " – $($_.Message)" })" })
+    $pc = @($d.TopCpu | Where-Object { $_ } | ForEach-Object { "$($_.Name) (PID $($_.Pid)) $($_.Cpu)%" }); $pm = @($d.TopMem | Where-Object { $_ } | ForEach-Object { "$($_.Name) (PID $($_.Pid)) $($_.MB) MB" })
+    & $sec 'Najbardziej obciążające procesy (CPU w okresie pomiaru, pamięć – zestaw roboczy):' @($(if ($pc.Count) { "CPU: $($pc -join ' · ')" }), $(if ($pm.Count) { "Pamięć: $($pm -join ' · ')" }))
+    & $sec 'Wolumeny:' @($d.Volumes | Where-Object { $_ } | ForEach-Object { "$($_.Drive)$(if ("$($_.Label)") { " ($($_.Label))" }) – $($_.FreePct)% wolnego ($($_.FreeGB) z $($_.SizeGB) GB)" })
+    if ("$($d.PhysicalDiskCount)" -ne '') { & $sec "Dyski fizyczne ($($d.PhysicalDiskCount)):" @(if (@($d.PhysicalDisksBad).Count) { @($d.PhysicalDisksBad | Where-Object { $_ } | ForEach-Object { "$($_.Name) $($_.Media) – $($_.Health) ($($_.Status))" }) } else { 'wszystkie w stanie Healthy' }) }
+    & $sec 'Karty sieciowe (fizyczne):' @($d.Adapters | Where-Object { $_ } | ForEach-Object { "$($_.Name) ($($_.Description)) – $($_.Status)$(if ("$($_.Status)" -eq 'Up' -and "$($_.Speed)") { ", $($_.Speed)" })" })
+    & $sec 'Certyfikaty komputera wygasające lub wygasłe:' @($d.Certs | Where-Object { $_ } | ForEach-Object { "$($_.Subject) – ważny do $($_.NotAfter) ($($_.DaysLeft) dni), wystawca $($_.Issuer), odcisk $($_.Thumbprint)" })
+    & $sec 'Oczekujący restart:' @($(if (@($d.PendingReboot).Count) { @($d.PendingReboot) -join ', ' }), $(if ([int]$d.PendingFileRename) { "operacje na plikach przy restarcie: $([int]$d.PendingFileRename)" }))
+    if ($d.HyperV) { & $sec "Hyper-V: maszyny działające $($d.HyperV.Running) z $($d.HyperV.Total)$(if ([int]$d.HyperV.Replicas) { ", repliki: $($d.HyperV.Replicas)" }):" @(if (@($d.HyperV.Bad).Count) { @($d.HyperV.Bad | Where-Object { $_ } | ForEach-Object { "$($_.Name): $($_.Why)" }) } else { 'wszystkie maszyny bez problemów' }) }
+    if ($d.Cluster) { $cl = $d.Cluster; & $sec "Klaster $($cl.Name) (węzły: $($cl.Nodes), CSV: $($cl.Csv), role: $($cl.Groups)):" @(@($cl.NodesBad | Where-Object { $_ } | ForEach-Object { "węzeł $($_.Name) – $($_.State)" }) + @($cl.CsvBad | Where-Object { $_ } | ForEach-Object { "CSV $($_.Name) – $($_.State)" }) + @($cl.GroupsBad | Where-Object { $_ } | ForEach-Object { "rola $($_.Name) – $($_.State)" }) + @(if (-not (@($cl.NodesBad).Count + @($cl.CsvBad).Count + @($cl.GroupsBad).Count)) { 'węzły Up, wolumeny CSV Online, role bez awarii' })) }
+    if ($d.Dc) {
+        $dc = $d.Dc
+        $yn = { param($v) if ($null -eq $v) { '?' } elseif ($v) { 'tak' } else { 'NIE' } }
+        $rp = if ($dc.ReplSource -ne 'Get-ADReplicationFailure') { 'replikacja AD: brak modułu ActiveDirectory albo błąd odczytu – ocena z dzienników' } elseif (@($dc.ReplFailures).Count) { "replikacja AD – błędy: $(@($dc.ReplFailures | Where-Object { $_ } | ForEach-Object { "$($_.Partner) (×$($_.Count), kod $($_.LastError), od $($_.First))" }) -join '; ')" } else { 'replikacja AD: bez błędów (Get-ADReplicationFailure)' }
+        & $sec 'Kontroler domeny:' @("udziały SYSVOL: $(& $yn $dc.Sysvol), NETLOGON: $(& $yn $dc.Netlogon)$(if ("$($dc.SysvolReady)" -ne '') { ", SysvolReady: $($dc.SysvolReady)" })", $rp, "Directory Service – błędy z 24 h: $([int]$dc.DsErrors)$(if ("$($dc.DsErrorsLast)") { "; ostatni: $($dc.DsErrorsLast)" })", "DFS Replication – błędy z 24 h: $([int]$dc.DfsrErrors)$(if ("$($dc.DfsrErrorsLast)") { "; ostatni: $($dc.DfsrErrorsLast)" })")
+    }
+    & $sec 'IIS – zatrzymane witryny i pule aplikacji:' @($d.Iis | Where-Object { $_ } | ForEach-Object { "$($_.Type) $($_.Name) – $($_.State)" })
+    & $sec 'Nie udało się sprawdzić:' @($d.Errors | Where-Object { $_ })
+    $buf -join [Environment]::NewLine
+}
+function Get-HealthRows {
+    # Wiersz na każdy serwer z listy (także niesprawdzony); kolumny tabeli „Weryfikacja stanu”, eksportu CSV i raportu HTML
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($it in $script:Servers) {
+        $name = $it.Name
+        $h = $script:Health[$name]
+        $row = [ordered]@{ Key = $name; Status = 'Nie sprawdzono'; Server = $it.Display; WinRmMs = $null; UptimeDays = $null; AutoStopped = $null; KeyServices = ''; Ev1h = ''; Ev24h = ''; CpuPct = $null; MemPct = $null; MinFreePct = $null; Reboot = ''; Note = ''; Checked = ''; Flag = 'muted'; _SevColor = ''; _SevBg = ''; _Icon = ''; _Search = '' }
+        if (Test-LinuxGuest $name) { $row.Status = 'Pominięty'; $row.Note = 'Linux (wg hosta Hyper-V) – nie sprawdzamy' }
+        elseif ($h) {
+            $ev = Get-HealthState $name
+            $row.Status = $ev.Status; $row.Checked = "$($h.CheckedAt)"; $row.WinRmMs = $h.WinRmMs
+            $first = @($ev.Issues | Where-Object { -not $_.Ignored })[0]
+            if ($first) { $row.Note = $first.Message }
+            if ($h.Ok -and $h.Data) {
+                $d = $h.Data
+                if ("$($d.UptimeHours)" -ne '') { $row.UptimeDays = [math]::Round([double]$d.UptimeHours / 24, 1) }
+                $row.AutoStopped = $ev.Stopped
+                $ks = @($d.KeyServices | Where-Object { $_ })
+                $kb = @($ks | Where-Object { "$($_.State)" -ne 'Running' })
+                $row.KeyServices = if ($kb.Count) { "Nie działa: $(@($kb | ForEach-Object { $_.Name }) -join ', ')" } elseif (@($ks | Where-Object { $_.Name -ne 'WinRM' }).Count) { "$(@($ks | Where-Object { $_.Name -ne 'WinRM' } | ForEach-Object { $_.Name }) -join ', '): OK" } else { '' }
+                $ev24 = @($d.Events | Where-Object { $_ })
+                if ($ev24.Count) {
+                    $s = @{ C1 = 0; E1 = 0; W1 = 0; C24 = 0; E24 = 0; W24 = 0 }; foreach ($l in $ev24) { foreach ($k in @($s.Keys)) { $s[$k] += [int]$l.$k } }
+                    $row.Ev1h = "$($s.C1)/$($s.E1)/$($s.W1)"; $row.Ev24h = "$($s.C24)/$($s.E24)/$($s.W24)$(if (@($ev24 | Where-Object { $_.Capped }).Count) { '+' })"
+                }
+                $row.CpuPct = $d.CpuPct; $row.MemPct = $d.RamPct
+                $row.MinFreePct = (@($d.Volumes | Where-Object { $_ -and "$($_.FreePct)" -ne '' }) | Measure-Object FreePct -Minimum).Minimum
+                $row.Reboot = if (@($d.PendingReboot | Where-Object { $_ }).Count) { 'Tak' } else { '' }
+            }
+            $row.Flag = $script:HealthMeta[$ev.Status].F
+        }
+        if ($script:HealthBusy.Contains($name)) { $row.Checked = if ($h) { "sprawdzanie… (poprzednio $($h.CheckedAt))" } else { 'sprawdzanie…' } }
+        $m = $script:HealthMeta[$row.Status]
+        $row._SevColor = $m.C; $row._SevBg = $m.B; $row._Icon = Get-Glyph $m.I
+        $row._Search = ("$name $($row.Status) $($row.Note) $($row.KeyServices)").ToLowerInvariant()
+        $rows.Add([pscustomobject]$row)
+    }
+    , $rows.ToArray()
+}
+function Update-HealthView {
+    if (-not $ui -or -not $ui.gridHealth) { return }
+    $rows = Get-SortedRows (Get-HealthRows) @(@{ Path = 'Status'; Desc = $false }, @{ Path = 'Server'; Desc = $false })
+    Set-GridRows $ui.gridHealth 'health' $rows -Keep -Filter { Update-HealthFilter }
+    $cnt = @{}; foreach ($r in $rows) { $cnt[$r.Status] = 1 + [int]$cnt[$r.Status] }
+    $ui.hChecked.Text = "$(@($rows).Count - [int]$cnt['Nie sprawdzono'] - [int]$cnt['Pominięty'])"
+    $ui.hOk.Text = "$([int]$cnt['OK'])"; $ui.hWarn.Text = "$([int]$cnt['Ostrzeżenie'])"; $ui.hCrit.Text = "$([int]$cnt['Krytyczny'])"; $ui.hNone.Text = "$([int]$cnt['Nie sprawdzono'])"
+    $ui.hCrit.Foreground = Brush $(if ($cnt['Krytyczny']) { '#FF7A86' } else { '#E4E8EF' })
+    Update-HealthAutoUi
+    Update-HealthDetail
+}
+function Update-HealthFilter {
+    if ($null -eq $ui.gridHealth.ItemsSource) { return }
+    $view = [System.Windows.Data.CollectionViewSource]::GetDefaultView($ui.gridHealth.ItemsSource)
+    if (-not $view) { return }
+    $t = $ui.txtHealthFilter.Text.Trim().ToLowerInvariant()
+    $prob = [bool]$ui.hfProblems.IsChecked
+    if (-not $t -and -not $prob) { $view.Filter = $null }
+    else {
+        $view.Filter = [Predicate[object]]({
+            param($o)
+            if ($prob -and $o.Status -ne 'Krytyczny' -and $o.Status -ne 'Ostrzeżenie') { return $false }
+            if ($t) { return "$($o._Search)".Contains($t) }
+            $true
+        }.GetNewClosure())
+    }
+    $ui.txtHealthCount.Text = "$($view.Count) z $(@($ui.gridHealth.ItemsSource).Count)"
+}
+function Update-HealthDetail {
+    $row = $ui.gridHealth.SelectedItem
+    if (-not $row) {
+        $ui.gridHealthFindings.ItemsSource = $null; $ui.dHealthDetail.Text = ''; $ui.txtHealthFindTitle.Text = 'Ustalenia'
+        $ui.dHealthEmpty.Text = 'Zaznacz serwer w tabeli powyżej'; $ui.dHealthEmpty.Visibility = 'Visible'
+        return
+    }
+    $h = $script:Health[$row.Key]
+    $ev = Get-HealthState $row.Key
+    $iss = @(if ($ev) { $ev.Issues })
+    Set-GridRows $ui.gridHealthFindings 'health:findings' $iss -Keep
+    $ui.txtHealthFindTitle.Text = "Ustalenia – $($row.Server)$(if ($ev) { " ($($ev.Status))" })"
+    $ui.dHealthEmpty.Text = if (-not $h) { 'Serwer nie był jeszcze sprawdzany' } else { 'Brak ustaleń – serwer działa poprawnie' }
+    $ui.dHealthEmpty.Visibility = if ($iss.Count) { 'Collapsed' } else { 'Visible' }
+    $txt = Format-HealthDetail $h $Config
+    if ($ui.dHealthDetail.Text -ne $txt) { $ui.dHealthDetail.Text = $txt }   # bez zmian – zostaje przewinięcie i zaznaczenie tekstu
+}
+function Update-HealthAutoUi {
+    if (-not $ui -or -not $ui.chkHealthAuto) { return }
+    $m = [int]$Config.HealthAutoMinutes
+    $ui.chkHealthAuto.IsChecked = ($m -gt 0)
+    if ($m -gt 0 -and -not $ui.txtHealthAutoMin.IsKeyboardFocusWithin) { $ui.txtHealthAutoMin.Text = "$m" }
+    elseif (-not "$($ui.txtHealthAutoMin.Text)".Trim()) { $ui.txtHealthAutoMin.Text = '15' }
+    $last = $script:HealthLastRun
+    if (-not $last) { $last = "$(@($script:Health.Values | Where-Object { $_ } | ForEach-Object { "$($_.CheckedAt)" } | Sort-Object -Descending)[0])" }
+    $ui.txtHealthLast.Text = "$(if ($last) { "Ostatnie sprawdzenie: $last" } else { 'Jeszcze nie sprawdzano' })$(if (Get-Operation 'Health') { ' · sprawdzanie w toku…' } elseif ($script:HealthAutoNext) { " · następne automatyczne o $($script:HealthAutoNext.ToLocalTime().ToString('HH:mm'))" }) · usługi automatyczne i kluczowe usługi ról, zdarzenia z 1 h i 24 h, CPU, RAM, dyski, restart, certyfikaty, karty sieciowe, Hyper-V, klaster, AD"
+}
+function Set-HealthUi {
+    if (-not $ui -or -not $ui.btnHealthAllText) { return }
+    $on = [bool](Get-Operation 'Health')
+    $ui.btnHealthAllText.Text = if ($on) { 'Przerwij sprawdzanie' } else { 'Sprawdź wszystkie' }
+    $ui.btnHealthAllIcon.Text = Get-Glyph $(if ($on) { 'E71A' } else { 'E95E' })
+    $ui.btnHealthSel.IsEnabled = -not $on
+    Update-HealthAutoUi
+}
+
+# ── Uruchamianie i odbiór wyników ──
+function Start-HealthCheck([string[]]$Targets, [switch]$Auto) {
+    if (Get-Operation 'Health') { if (-not $Auto) { Show-Toast 'Weryfikacja stanu już trwa – poczekaj na jej zakończenie albo ją przerwij.' 'warn' }; return }
+    $Targets = @($Targets | Where-Object { $_ -and (Get-ServerItem $_) -and -not (Test-LinuxGuest $_) } | Select-Object -Unique)
+    if (-not $Targets.Count) { if (-not $Auto) { Show-Toast 'Brak serwerów do sprawdzenia (maszyny z Linuksem są pomijane).' 'info' }; Update-HealthAuto; return }
+    $text = $HealthCollector.ToString()
+    $hArgs = @([int]$Config.HealthMaxEvents, [int]$Config.HealthCertDays)
+    $items = foreach ($t in $Targets) {
+        [void]$script:HealthBusy.Add($t)
+        @{ Target = $t; Opt = @{ HealthText = $text; HealthArgs = $hArgs; Credential = $script:Cred; ConnectTimeoutSec = [int]$Config.ConnectTimeoutSec; Preflight = [bool]$Config.Preflight; DiagPorts = [int[]]@($Config.DiagPorts); DiagTimeoutMs = [int]$Config.DiagTimeoutMs } }
+    }
+    # limit jednego serwera: co najmniej limit połączenia WinRM + czas na samo sprawdzenie i diagnozę niedostępności
+    $tmo = [Math]::Max([int]$Config.HealthTimeoutSec, [int]$Config.ConnectTimeoutSec + 30)
+    if (-not $Auto -or $Targets.Count -le 20) { Write-Log ("Weryfikacja stanu – start: {0}{1}" -f $(if ($Targets.Count -le 8) { Join-Short ($Targets | ForEach-Object { Get-DisplayName $_ }) 8 } else { "$($Targets.Count) serwerów" }), $(if ($Auto) { ' (automatycznie)' })) 'INFO' 'Weryfikacja' }
+    [void](Start-Operation -Kind 'Health' -Name 'Weryfikacja stanu' -Items @($items) -Pool 'Health' -TimeoutSec $tmo -State @{ Ok = 0; Warn = 0; Crit = 0; Offline = 0; Cancelled = 0; Errors = 0; AuthFails = 0; AnyOk = $false; NewCrit = 0; Auto = [bool]$Auto } `
+        -OnResult { param($op, $r) Receive-HealthResult $op $r } -OnComplete { param($op) Complete-HealthCheck $op })
+    Set-HealthUi
+    $script:UiDirty.Health = $true
+}
+function Receive-HealthResult($Op, $R) {
+    $name = $R.Name
+    [void]$script:HealthBusy.Remove($name)
+    $script:UiDirty.Health = $true
+    $st = $Op.State
+    if ($R.ErrorId -eq 'SrCancelled') { $st.Cancelled++; return }   # przerwane sprawdzenie nie zmienia poprzedniego wyniku
+    if (-not (Get-ServerItem $name)) { return }                     # usunięty z listy w trakcie sprawdzania
+    if ($R.ErrorId -eq 'SrNoResult' -or (-not $R.Ok -and -not "$($R.ErrorId)" -and -not $R.Diag)) {
+        $st.Errors++; Write-Log "[$(Get-DisplayName $name)] Błąd programu podczas weryfikacji stanu (to nie jest brak połączenia): $($R.Error)" 'ERROR' 'Program'; return
+    }
+    $prev = $script:Health[$name]
+    $prevSt = if ($prev) { "$((Get-HealthState $name).Status)" } else { '' }
+    # karty sieciowe, które działały w którymś sprawdzeniu: rozłączenie takiej karty to ostrzeżenie, a portu nigdy nieużywanego – informacja
+    $up = @(@($prev.UpEver) + @(if ($R.Ok -and $R.Data) { @($R.Data.Adapters | Where-Object { $_ -and "$($_.Status)" -eq 'Up' } | ForEach-Object { "$($_.Name)" }) }) | Where-Object { $_ } | Select-Object -Unique)
+    $dg = $R.Diag
+    $h = [pscustomobject]@{
+        Name = $name; CheckedAt = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); Ok = [bool]$R.Ok; Error = "$($R.Error)"; ErrorId = "$($R.ErrorId)"
+        DiagClass = $(if ($dg) { "$($dg.Class)" } else { '' }); DiagCause = $(if ($dg) { "$($dg.Cause)" } else { '' }); DiagRemedy = $(if ($dg) { "$($dg.Remedy)" } else { '' })
+        WinRmMs = $R.PSObject.Properties['WinRmMs'].Value; TimeOffsetSec = $R.PSObject.Properties['TimeOffsetSec'].Value; DurationSec = $R.DurationSec
+        UpEver = [string[]]$up; Data = $(if ($R.Ok) { $R.Data } else { $null }); Json = $(if ($R.Ok) { "$($R.PSObject.Properties['Json'].Value)" } else { '' })
+    }
+    $script:Health[$name] = $h
+    $ev = Get-HealthState $name
+    switch ($ev.Status) { 'Krytyczny' { $st.Crit++ } 'Ostrzeżenie' { $st.Warn++ } default { $st.Ok++ } }
+    if (-not $R.Ok -and $h.DiagClass -ne 'Remote') { $st.Offline++ }
+    if ($ev.Status -eq 'Krytyczny' -and $prevSt -ne 'Krytyczny') { $st.NewCrit++ }
+    # dziennik: serwery z problemem (w sprawdzeniu automatycznym – tylko zmiana statusu) i powrót do OK
+    $act = @($ev.Issues | Where-Object { -not $_.Ignored })
+    if ($ev.Status -ne 'OK' -and (-not $st.Auto -or $ev.Status -ne $prevSt)) { Write-Log ("[{0}] Weryfikacja stanu: {1} – {2}{3}" -f (Get-DisplayName $name), $ev.Status, $act[0].Message, $(if ($act.Count -gt 1) { " (+$($act.Count - 1))" })) $(if ($ev.Status -eq 'Krytyczny') { 'ERROR' } else { 'WARN' }) 'Weryfikacja' }
+    elseif ($ev.Status -eq 'OK' -and $prevSt -and $prevSt -ne 'OK') { Write-Log "[$(Get-DisplayName $name)] Weryfikacja stanu: OK (wcześniej: $prevSt)" 'OK' 'Weryfikacja' }
+    # ochrona konta jak przy skanie: poświadczenia niesprawdzone w domenie – 2 serwery naraz, aż któryś je przyjmie; 3 odmowy z rzędu – przerwanie
+    if ($R.Ok -or $h.DiagClass -eq 'Remote') {
+        $st.AnyOk = $true; $st.AuthFails = 0
+        if ($script:Cred -and $script:CredVerified -ne $true) { $script:CredVerified = $true; [void](Get-EnginePool 'Health'); Write-Log "Serwer przyjął poświadczenia konta $($script:Cred.UserName) – weryfikacja stanu dalej z pełną równoległością" 'INFO' 'Weryfikacja' }
+    } elseif ($h.DiagClass -eq 'Auth' -and $script:Cred) {
+        $st.AuthFails++
+        if ($st.AuthFails -ge 3 -and -not $st.AnyOk -and -not $Op.Cancelled) {
+            Stop-Operation $Op 'Przerwano: kolejne serwery odrzucają poświadczenia (ochrona przed zablokowaniem konta)'
+            [void]$script:PendingDialogs.Add(@{ Text = "Trzy kolejne serwery odrzuciły poświadczenia konta $($script:Cred.UserName), a żaden ich nie przyjął. Weryfikację stanu przerwano, żeby nie zablokować konta w domenie.`n`nSprawdź hasło (przycisk konta) i uruchom sprawdzenie ponownie."; Title = 'Weryfikacja przerwana'; Tone = 'crit' })
+        }
+    }
+}
+function Complete-HealthCheck($Op) {
+    $st = $Op.State
+    $script:HealthBusy.Clear()
+    $el = [int]((Get-Date) - $Op.Started).TotalSeconds
+    Save-HealthCache
+    $script:HealthLastRun = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $msg = "Weryfikacja stanu zakończona w $el s: OK $($st.Ok), ostrzeżenia $($st.Warn), krytyczne $($st.Crit)$(if ($st.Offline) { " (bez połączenia: $($st.Offline))" })$(if ($st.Cancelled) { ", przerwane $($st.Cancelled)" })$(if ($st.Errors) { ", błąd programu $($st.Errors)" })"
+    Write-Log $msg $(if ($st.Crit -or $st.Errors -or $Op.Cancelled) { 'WARN' } else { 'OK' }) 'Weryfikacja'
+    Update-HealthAuto   # następne automatyczne – N minut od końca tego sprawdzenia
+    if (-not $script:Headless -and $ui) {
+        $ui.txtStatus.Text = $msg; $script:IdleStatus = $msg
+        if (-not $st.Auto) { Show-Toast $msg $(if ($st.Crit) { 'crit' } elseif ($st.Warn -or $Op.Cancelled -or $st.Errors) { 'warn' } else { 'ok' }) 6 }
+        elseif ($st.NewCrit) { Show-Toast "Weryfikacja automatyczna: nowy stan krytyczny na $(Get-PlCount $st.NewCrit 'serwerze' 'serwerach' 'serwerach')" 'crit' 8 }
+        Set-HealthUi
+    }
+    $script:UiDirty.Health = $true
+}
+function Update-HealthAuto {
+    # sprawdzanie automatyczne co HealthAutoMinutes (0 = wyłączone), liczone od końca ostatniego sprawdzenia albo od zmiany ustawienia
+    $m = [int]$Config.HealthAutoMinutes
+    $script:HealthAutoNext = if ($m -gt 0) { [DateTime]::UtcNow.AddMinutes($m) } else { $null }
+    Update-HealthAutoUi
+}
+function Invoke-HealthAuto {
+    if (-not $script:HealthAutoNext -or [DateTime]::UtcNow -lt $script:HealthAutoNext) { return }
+    if (Get-Operation 'Health') { Update-HealthAuto; return }   # sprawdzenie już trwa – ta tura jest pomijana
+    $script:HealthAutoNext = $null
+    Start-HealthCheck @($script:Servers | ForEach-Object { $_.Name }) -Auto
+}
+function Set-HealthAutoFromUi {
+    # pole „Auto co … min” w widoku: zaznaczone – interwał z pola (1–1440, domyślnie 15), odznaczone – wyłączone; zapis w settings.json
+    $m = 0
+    if ($ui.chkHealthAuto.IsChecked) { if (-not [int]::TryParse("$($ui.txtHealthAutoMin.Text)".Trim(), [ref]$m) -or $m -lt 1 -or $m -gt 1440) { $m = 15 } }
+    if ($m -eq [int]$Config.HealthAutoMinutes) { Update-HealthAutoUi; return }
+    $Config.HealthAutoMinutes = $m
+    try { Save-UserSettings } catch { Write-Log "Nie zapisano ustawień: $($_.Exception.Message)" 'WARN' 'Ustawienia' }
+    Write-Log $(if ($m) { "Weryfikacja stanu: automatycznie co $m min" } else { 'Weryfikacja stanu: sprawdzanie automatyczne wyłączone' }) 'INFO' 'Weryfikacja'
+    Update-HealthAuto
+}
+
+# ── Zapis i odczyt ostatniego wyniku (Cache\health_last.json) ──
+function Save-HealthCache {
+    # JSON z serwera (Json) wstawiany bez ponownej serializacji – zapis kilkuset wyników trwa ułamek sekundy; wczytane z pliku – serializowane raz
+    $f = Get-HealthCacheFile
+    try {
+        $parts = foreach ($it in $script:Servers) {
+            $h = $script:Health[$it.Name]
+            if (-not $h) { continue }
+            if ($h.Ok -and $h.Data -and -not $h.Json) { $h.Json = ConvertTo-Json -InputObject $h.Data -Depth 8 -Compress }
+            $meta = [pscustomobject]@{ Name = $h.Name; CheckedAt = $h.CheckedAt; Ok = $h.Ok; Error = $h.Error; ErrorId = $h.ErrorId; DiagClass = $h.DiagClass; DiagCause = $h.DiagCause; DiagRemedy = $h.DiagRemedy
+                                       WinRmMs = $h.WinRmMs; TimeOffsetSec = $h.TimeOffsetSec; DurationSec = $h.DurationSec; UpEver = [string[]]@($h.UpEver | Where-Object { $_ }) } | ConvertTo-Json -Depth 3 -Compress
+            $meta.Substring(0, $meta.Length - 1) + ',"Data":' + $(if ($h.Ok -and $h.Json) { $h.Json } else { 'null' }) + '}'
+        }
+        Write-SnapshotText $f ('{"Version":1,"Saved":"' + (Get-Date -Format 's') + '","Results":[' + (@($parts) -join ',') + ']}')
+    } catch { Write-Log "Nie zapisano wyników weryfikacji stanu w $f`: $($_.Exception.Message)" 'WARN' 'Weryfikacja' }
+}
+function Import-HealthCache {
+    $f = Get-HealthCacheFile
+    if (-not (Test-Path -LiteralPath $f)) { return }
+    try {
+        $j = [IO.File]::ReadAllText($f, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        $n = 0
+        foreach ($x in @($j.Results)) {
+            if (-not $x -or -not "$($x.Name)" -or -not (Get-ServerItem "$($x.Name)")) { continue }
+            $script:Health["$($x.Name)"] = [pscustomobject]@{
+                Name = "$($x.Name)"; CheckedAt = "$($x.CheckedAt)"; Ok = [bool]$x.Ok; Error = "$($x.Error)"; ErrorId = "$($x.ErrorId)"; DiagClass = "$($x.DiagClass)"; DiagCause = "$($x.DiagCause)"; DiagRemedy = "$($x.DiagRemedy)"
+                WinRmMs = $x.WinRmMs; TimeOffsetSec = $x.TimeOffsetSec; DurationSec = $x.DurationSec; UpEver = [string[]]@($x.UpEver | Where-Object { $_ }); Data = $x.Data; Json = ''
+            }
+            $n++
+        }
+        if ($n) { Write-Log "Weryfikacja stanu: wczytano ostatnie wyniki $n serwerów ($f)" 'INFO' 'Weryfikacja' }
+    } catch { Write-Log "Nie wczytano wyników weryfikacji stanu z $f`: $($_.Exception.Message)" 'WARN' 'Weryfikacja' }
+}
+
+# ── Eksport HTML (CSV – Export-GridCsv) ──
+function Export-HealthReport {
+    param([object[]]$Rows, [string]$Path = '', [switch]$NoOpen)
+    $Rows = @($Rows | Where-Object { $_ })
+    if (-not $Rows.Count) { Show-Toast 'Brak wierszy do eksportu.' 'info'; return $null }
+    if (-not $Path) { New-Item -ItemType Directory -Force -Path $Config.ReportDir | Out-Null; $Path = Join-Path $Config.ReportDir ('Weryfikacja_stanu_{0:yyyyMMdd_HHmm}.html' -f (Get-Date)) }
+    $css = $script:ReportCss + '.p-{color:var(--ok);background:color-mix(in srgb,var(--ok) 16%,transparent)}.p-muted{color:var(--muted)}pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 Consolas,monospace;margin:12px 0 0}'
+    $w = New-Object System.IO.StreamWriter($Path, $false, (New-Object System.Text.UTF8Encoding $true))
+    try {
+        $now = Get-Date -Format 'yyyy-MM-dd HH:mm'
+        $w.Write("<!DOCTYPE html><html lang=""pl""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1""><title>Weryfikacja stanu serwerów $now</title><style>$css</style></head><body>")
+        $w.Write("<h1>Weryfikacja stanu serwerów</h1><div class=""muted"">Wygenerowano $now przez $(HtmlEnc "$env:USERDOMAIN\$env:USERNAME"), wersja programu $(HtmlEnc $script:AppVersion) – $($Rows.Count) serwerów (widok programu z filtrem). Zdarzenia: krytyczne / błędy / ostrzeżenia z dzienników System i Application.</div>")
+        $cnt = @{}; foreach ($r in $Rows) { $cnt["$($r.Status)"] = 1 + [int]$cnt["$($r.Status)"] }
+        $w.Write('<div class="tiles">')
+        foreach ($t in @(@('Krytyczny', 'var(--crit)'), @('Ostrzeżenie', 'var(--warn)'), @('OK', 'var(--ok)'), @('Nie sprawdzono', ''))) { $w.Write("<div class=""tile""><span class=""muted"">$(HtmlEnc $t[0])</span><b style=""color:$($t[1])"">$([int]$cnt[$t[0]])</b></div>") }
+        $w.Write('</div><h2>Stan serwerów</h2>')
+        Write-HtmlTable $w @($Rows | Select-Object Status, Server, WinRmMs, UptimeDays, AutoStopped, KeyServices, Ev1h, Ev24h, CpuPct, MemPct, MinFreePct, Reboot, Note, Checked, Flag)
+        $w.Write('<h2>Szczegóły</h2><button onclick="document.querySelectorAll(''details'').forEach(d=>d.open=true)">Rozwiń wszystkie</button><button onclick="document.querySelectorAll(''details'').forEach(d=>d.open=false)">Zwiń wszystkie</button>')
+        foreach ($r in $Rows) {
+            $ev = Get-HealthState $r.Key
+            $w.Write("<details$(if ($r.Status -eq 'Krytyczny' -or $r.Status -eq 'Ostrzeżenie') { ' open' })><summary><span class=""pill p-$(HtmlFlag $r.Flag)"">$(HtmlEnc $r.Status)</span> $(HtmlEnc $r.Server) <span class=""muted"">$(HtmlEnc $r.Checked)</span></summary><div>")
+            if ($ev) { Write-HtmlIssues $w @($ev.Issues | Where-Object { -not $_.Ignored }) }
+            $w.Write("<pre>$(HtmlEnc (Format-HealthDetail $script:Health[$r.Key] $Config))</pre></div></details>")
+        }
+        $w.Write('</body></html>')
+    } finally { $w.Dispose() }
+    Write-Log "Raport weryfikacji stanu (HTML, $($Rows.Count) serwerów): $Path" 'OK' 'Eksport'
+    if (-not $NoOpen -and -not $script:Headless) {
+        Show-Toast "Zapisano raport: $([IO.Path]::GetFileName($Path))" 'ok'
+        try { Start-Process $Path } catch { Write-Log "Nie udało się otworzyć raportu: $($_.Exception.Message)" 'WARN' 'Raport' }
+    }
+    $Path
+}
+#endregion
+
 #region ── Okno Ustawienia ─────────────────────────────────────────────────────
 function New-SettingsDialog {
     $dlg = New-UiElement $script:SettingsXamlText
@@ -9951,6 +10998,7 @@ function Update-SettingsButton {
 }
 function Show-SettingsDialog {
     $cveBefore = "$($Config.CveCheck)|$($Config.CveMonths)|$($Config.CveProxy)"
+    $autoBefore = [int]$Config.HealthAutoMinutes
     try { $dlg = New-SettingsDialog } catch { Show-Message "Nie udało się otworzyć okna ustawień: $($_.Exception.Message)" 'Ustawienia' 'crit'; return }
     $dlg.Tag = @{ Result = $false }
     if ($script:UnlockState.Locked) { Wait-Unlocked }
@@ -9964,6 +11012,10 @@ function Show-SettingsDialog {
         $ui.txtDays.Text = "$($Config.EventDays)"
         Update-SettingsButton
         foreach ($k in @($script:Pools.Keys)) { if ($script:Pools[$k]) { [void](Get-EnginePool $k) } }   # nowy limit równoległości
+        # weryfikacja stanu: ocena wyników wg nowych progów (bez nowego sprawdzenia), nowy interwał sprawdzania automatycznego
+        $script:HealthGen++; $script:UiDirty.Health = $true
+        if ([int]$Config.HealthAutoMinutes -ne $autoBefore) { Update-HealthAuto }
+        if (-not $script:Ops.Count) { Invoke-UiRefresh }
         if ($script:SetDlg.Changed) {
             # nowe progi i reguły: ponowna analiza zapisanych wyników (w tle, z migawek) – po trwającym skanie, jeśli trwa
             if ((Get-Operation 'Scan') -or (Get-Operation 'Load')) {
@@ -10005,6 +11057,7 @@ function Remove-IgnoreRule($Issue) {
 function Update-IgnoreRules {
     # Reguły wyciszeń zmieniają tylko podział problemów – bez ponownej analizy
     Update-IgnoreSet
+    $script:HealthGen++   # ustalenia weryfikacji stanu też (Get-HealthState)
     foreach ($k in @($script:Data.Keys)) { $d = $script:Data[$k]; if ($d -and $d.PSObject.Properties['_AllIssues']) { Split-ServerIssues $k $d; Update-ServerItem $k } }
     foreach ($k in @($script:FullCache.Keys)) { $d = $script:FullCache[$k]; if ($d -and $d.PSObject.Properties['_AllIssues']) { Split-ServerIssues $k $d } }
     Update-VmIndex
@@ -10016,6 +11069,7 @@ function Update-IgnoredGrid {
     $muted = New-Object System.Collections.Generic.List[object]
     foreach ($k in @($script:Data.Keys)) { $d = $script:Data[$k]; if ($d -and $d.PSObject.Properties['_Ignored']) { foreach ($i in @($d._Ignored)) { if ($i) { $muted.Add(@{ S = $k; K = $i.IssueKey }) } } } }
     foreach ($si in @((Get-StationClockIssue), $script:StationNetIssue, $script:CveIssue)) { if ($si -and (Test-IssueIgnored '(stacja)' $si.IssueKey)) { $muted.Add(@{ S = '(stacja)'; K = $si.IssueKey }) } }
+    foreach ($k in @($script:Health.Keys)) { if (Get-ServerItem $k) { $hs = Get-HealthState $k; if ($hs) { foreach ($i in @($hs.Issues | Where-Object { $_.Ignored })) { $muted.Add(@{ S = $k; K = $i.IssueKey }) } } } }   # ustalenia weryfikacji stanu
     foreach ($m in $muted) { foreach ($v in (Get-IssueKeyVariants $m.K)) { foreach ($rk in "*|$v", "$($m.S)|$v") { if (-not $hits.ContainsKey($rk)) { $hits[$rk] = @{} }; $hits[$rk][$m.S] = $true } } }
     $rows = @($Config.IgnoredIssues | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Server = $(if ($_.Server -eq '*') { '* (wszystkie)' } else { Get-DisplayName $_.Server }); Text = $_.Text; Hits = [int]$(if ($hits.ContainsKey("$($_.Server)|$($_.Key)")) { $hits["$($_.Server)|$($_.Key)"].Count }); Added = $_.Added; By = $_.By; _Rule = $_ } })
     $script:IgDlg.Grid.ItemsSource = $rows
@@ -10284,6 +11338,10 @@ if ($script:UiState.WindowMaximized) { $window.WindowState = 'Maximized' }
 $script:EngineTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:EngineTimer.Interval = [TimeSpan]::FromMilliseconds(300)
 $script:EngineTimer.Add_Tick({ Update-Operations })
+# weryfikacja stanu: sprawdzanie automatyczne co HealthAutoMinutes (Invoke-HealthAuto sprawdza termin co 20 s)
+$script:HealthTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:HealthTimer.Interval = [TimeSpan]::FromSeconds(20)
+$script:HealthTimer.Add_Tick({ try { Invoke-HealthAuto } catch { Write-Log "Błąd sprawdzania automatycznego: $($_.Exception.Message) [linia $($_.InvocationInfo.ScriptLineNumber)]" 'ERROR' 'Weryfikacja' } })
 
 function Update-CredLabel {
     if ($script:Cred) { $ui.txtCredUser.Text = $script:Cred.UserName; $ui.txtCredMode.Text = 'inne konto' }
@@ -10354,8 +11412,17 @@ function Update-LogFilter {
     }.GetNewClosure())
 }
 function Show-View([string]$Name) {
-    switch ($Name) { 'Overview' { $ui.rbOverview.IsChecked = $true } 'Vms' { $ui.rbVms.IsChecked = $true } 'Server' { $ui.rbServer.IsChecked = $true } }
+    switch ($Name) { 'Overview' { $ui.rbOverview.IsChecked = $true } 'Vms' { $ui.rbVms.IsChecked = $true } 'Server' { $ui.rbServer.IsChecked = $true } 'Health' { $ui.rbHealth.IsChecked = $true } }
 }
+function Update-ViewSwitchLabels {
+    # wąskie okno (1366 px albo 1920 px przy skalowaniu 150 %): krótkie podpisy przełącznika widoków – przyciski z prawej (Skanuj wszystkie) zostają widoczne
+    $narrow = $window.ActualWidth -gt 0 -and $window.ActualWidth -lt 1480
+    $ui.rbOverviewText.Text = if ($narrow) { 'Serwery' } else { 'Wszystkie serwery' }
+    $ui.rbServerText.Text = if ($narrow) { 'Szczegóły' } else { 'Szczegóły serwera' }
+    $ui.rbHealthText.Text = if ($narrow) { 'Weryfikacja' } else { 'Weryfikacja stanu' }
+}
+$window.Add_SizeChanged({ Update-ViewSwitchLabels })
+function Set-ViewVisibility([string]$Name) { foreach ($v in 'Overview', 'Vms', 'Server', 'Health') { $ui["view$v"].Visibility = $(if ($v -eq $Name) { 'Visible' } else { 'Collapsed' }) } }
 function Get-SelectedServerNames { @($ui.lstServers.SelectedItems | ForEach-Object { $_.Name }) }
 function Export-GridCsv($Grid, [string]$Name) {
     if ($null -eq $Grid.ItemsSource) { return }
@@ -10396,12 +11463,13 @@ $onGridSorting = {
     $e.Handled = $true   # zawsze własne sortowanie – domyślne rzuca wyjątkiem przy mieszanych typach liczb
     try { Invoke-GridSort $src $e.Column } catch { Write-Log "Nie udało się posortować: $($_.Exception.Message)" 'WARN' 'Tabela' }
 }
-foreach ($g in 'gridDetail', 'gridServers', 'gridIssues', 'gridHosts', 'gridVms') { $ui[$g].Add_Sorting($onGridSorting) }
+foreach ($g in 'gridDetail', 'gridServers', 'gridIssues', 'gridHosts', 'gridVms', 'gridHealth', 'gridHealthFindings') { $ui[$g].Add_Sorting($onGridSorting) }
 
 # Widoki
-$ui.rbOverview.Add_Checked({ $ui.viewOverview.Visibility = 'Visible'; $ui.viewVms.Visibility = 'Collapsed'; $ui.viewServer.Visibility = 'Collapsed'; Invoke-UiAction 'Widok' { if ($script:UiDirty.Overview -or $null -eq $ui.gridIssues.ItemsSource) { Update-Overview; $script:UiDirty.Overview = $false } } })
-$ui.rbVms.Add_Checked({ $ui.viewOverview.Visibility = 'Collapsed'; $ui.viewVms.Visibility = 'Visible'; $ui.viewServer.Visibility = 'Collapsed'; Invoke-UiAction 'Widok' { Update-VmView; $script:UiDirty.Vms = $false } })
-$ui.rbServer.Add_Checked({ $ui.viewOverview.Visibility = 'Collapsed'; $ui.viewVms.Visibility = 'Collapsed'; $ui.viewServer.Visibility = 'Visible'; Invoke-UiAction 'Widok' { Show-ServerDetail $script:CurrentServer; $script:UiDirty.Detail = $false } })
+$ui.rbOverview.Add_Checked({ Set-ViewVisibility 'Overview'; Invoke-UiAction 'Widok' { if ($script:UiDirty.Overview -or $null -eq $ui.gridIssues.ItemsSource) { Update-Overview; $script:UiDirty.Overview = $false } } })
+$ui.rbVms.Add_Checked({ Set-ViewVisibility 'Vms'; Invoke-UiAction 'Widok' { Update-VmView; $script:UiDirty.Vms = $false } })
+$ui.rbServer.Add_Checked({ Set-ViewVisibility 'Server'; Invoke-UiAction 'Widok' { Show-ServerDetail $script:CurrentServer; $script:UiDirty.Detail = $false } })
+$ui.rbHealth.Add_Checked({ Set-ViewVisibility 'Health'; Invoke-UiAction 'Widok' { Update-HealthView; $script:UiDirty.Health = $false } })
 
 # Filtry (z opóźnieniem – bez przeliczania po każdym znaku)
 foreach ($rb in 'rbSevAll', 'rbSevCrit', 'rbSevWarn', 'rbSevInfo') { $ui[$rb].Add_Checked({ Update-IssueFilter }) }
@@ -10413,6 +11481,8 @@ $ui.chkIgnored.Add_Click({ Invoke-UiAction 'Widok' { Update-Overview } })
 $ui.chkGroup.Add_Click({ Invoke-UiAction 'Widok' { Update-Overview } })
 foreach ($rb in 'vfAll', 'vfRunning', 'vfOff', 'vfProblems', 'vfNotListed') { $ui[$rb].Add_Checked({ Update-VmFilter }) }
 $ui.txtVmFilter.Add_TextChanged({ Request-Filter 'vms' { Update-VmFilter } })
+foreach ($rb in 'hfAll', 'hfProblems') { $ui[$rb].Add_Checked({ Update-HealthFilter }) }
+$ui.txtHealthFilter.Add_TextChanged({ Request-Filter 'health' { Update-HealthFilter } })
 foreach ($rb in 'lfAll', 'lfWarn', 'lfErr') { $ui[$rb].Add_Checked({ Update-LogFilter }) }
 $ui.txtLogFilter.Add_TextChanged({ Request-Filter 'log' { Update-LogFilter } })
 
@@ -10444,6 +11514,7 @@ function Format-RowDetail($Row) {
 }
 $ui.gridDetail.Add_SelectionChanged({ $ui.dRowDetail.Text = Format-RowDetail $ui.gridDetail.SelectedItem })
 $ui.gridIssues.Add_SelectionChanged({ if (-not $script:KeepSelection) { $ui.dIssueDetail.Text = Format-RowDetail $ui.gridIssues.SelectedItem } })   # odświeżenie w trakcie skanu nie czyści panelu
+$ui.gridHealth.Add_SelectionChanged({ if (-not $script:KeepSelection) { Invoke-UiAction 'Widok' { Update-HealthDetail } } })
 
 function Remove-SelectedServers {
     $sel = @($ui.lstServers.SelectedItems)
@@ -10466,6 +11537,7 @@ function Add-ServerMenuItems($Menu, [string[]]$Names) {
     $busy = [bool](Get-Operation 'Scan')
     [void]$Menu.Items.Add((New-MenuItem $(if ($cnt -gt 1) { "Skanuj zaznaczone ($cnt)" } else { 'Skanuj ten serwer' }) 'E768' { Start-Scan @($script:MenuServers) } -Enabled (-not $busy)))
     [void]$Menu.Items.Add((New-MenuItem $(if ($cnt -gt 1) { "Diagnozuj połączenie ($cnt)" } else { 'Diagnozuj połączenie' }) 'E9D9' { Start-Diagnostics @($script:MenuServers) }))
+    [void]$Menu.Items.Add((New-MenuItem $(if ($cnt -gt 1) { "Sprawdź stan ($cnt)" } else { 'Sprawdź stan (weryfikacja)' }) 'E95E' { Start-HealthCheck @($script:MenuServers); Show-View 'Health' } -Enabled (-not [bool](Get-Operation 'Health'))))
     [void]$Menu.Items.Add((New-MenuItem 'Kopiuj nazwy' 'E8C8' { [System.Windows.Clipboard]::SetText(($script:MenuServers -join [Environment]::NewLine)); Show-Toast "Skopiowano nazw: $($script:MenuServers.Count)" 'ok' }))
     if ($cnt -ne 1) { return }
     [void]$Menu.Items.Add((New-MenuSeparator))
@@ -10541,6 +11613,7 @@ $script:DetailMenuOpening = {
     if ($p -and $r.PSObject.Properties[$p] -and "$($r.$p)") { $script:MenuCell = "$($r.$p)"; [void]$m.Items.Add((New-MenuItem "Kopiuj wartość: $((Get-Header $p) -replace '_', '__')" 'E8C8' { [System.Windows.Clipboard]::SetText($script:MenuCell); Show-Toast 'Skopiowano.' 'ok' 2 })) }
 }
 $ui.gridIssues.ContextMenu = New-Object System.Windows.Controls.ContextMenu; $ui.gridIssues.Add_ContextMenuOpening($script:IssueMenuOpening)
+$ui.gridHealthFindings.ContextMenu = New-Object System.Windows.Controls.ContextMenu; $ui.gridHealthFindings.Add_ContextMenuOpening($script:IssueMenuOpening)   # ustalenia weryfikacji stanu: wycisz / przywróć, kopiuj
 $ui.gridDetail.ContextMenu = New-Object System.Windows.Controls.ContextMenu; $ui.gridDetail.Add_ContextMenuOpening($script:DetailMenuOpening)
 
 $addHandler = {
@@ -10629,10 +11702,19 @@ $ui.btnCsv.Add_Click({ Invoke-UiAction 'Eksport' { $sel = $ui.lstSections.Select
 $ui.btnIssuesCsv.Add_Click({ Invoke-UiAction 'Eksport' { Export-GridCsv $ui.gridIssues 'Problemy' } })
 $ui.btnServersCsv.Add_Click({ Invoke-UiAction 'Eksport' { Export-GridCsv $ui.gridServers 'Stan_serwerow' } })
 $ui.btnVmCsv.Add_Click({ Invoke-UiAction 'Eksport' { Export-GridCsv $ui.gridVms 'Maszyny_wirtualne' } })
+# Weryfikacja stanu: „Sprawdź wszystkie” w trakcie sprawdzania przerywa je; „Sprawdź zaznaczone” – wiersze tabeli, a bez nich zaznaczenie listy serwerów
+$ui.btnHealthAll.Add_Click({ $op = Get-Operation 'Health'; if ($op) { Stop-Operation $op 'Weryfikacja stanu przerwana przez użytkownika'; return }; Invoke-UiAction 'Weryfikacja' { Start-HealthCheck @($script:Servers | ForEach-Object { $_.Name }) } })
+$ui.btnHealthSel.Add_Click({ Invoke-UiAction 'Weryfikacja' { $n = @($ui.gridHealth.SelectedItems | ForEach-Object { $_.Key }); if (-not $n.Count) { $n = @(Get-SelectedServerNames) }; if ($n.Count) { Start-HealthCheck $n } else { Show-Toast 'Zaznacz serwery w tabeli albo na liście po lewej.' 'info' } } })
+$ui.btnHealthCsv.Add_Click({ Invoke-UiAction 'Eksport' { Export-GridCsv $ui.gridHealth 'Weryfikacja_stanu' } })
+$ui.btnHealthHtml.Add_Click({ Invoke-UiAction 'Eksport' { if ($null -ne $ui.gridHealth.ItemsSource) { [void](Export-HealthReport -Rows @([System.Windows.Data.CollectionViewSource]::GetDefaultView($ui.gridHealth.ItemsSource))) } } })
+$ui.chkHealthAuto.Add_Click({ Invoke-UiAction 'Weryfikacja' { Set-HealthAutoFromUi } })
+$ui.txtHealthAutoMin.Add_LostFocus({ if ($ui.chkHealthAuto.IsChecked) { Invoke-UiAction 'Weryfikacja' { Set-HealthAutoFromUi } } })
+$ui.txtHealthAutoMin.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Return' -and $ui.chkHealthAuto.IsChecked) { Invoke-UiAction 'Weryfikacja' { Set-HealthAutoFromUi } } })
 
 $ui.gridIssues.Add_MouseDoubleClick({ param($s, $e) $i = Get-ClickedRowItem $e; if ($i -and $i.ServerKey -and (Get-ServerItem $i.ServerKey)) { Invoke-UiAction 'Widok' { Select-Server $i.ServerKey $i.Section } } elseif ($i -and $i.PSObject.Properties['_Items'] -and $i._Count -gt 1) { Invoke-UiAction 'Widok' { Show-IssueGroup $i } } })
 $ui.gridServers.Add_MouseDoubleClick({ param($s, $e) $r = Get-ClickedRowItem $e; if ($r) { Invoke-UiAction 'Widok' { Select-Server $r.Key 'Issues' } } })
 $ui.gridHosts.Add_MouseDoubleClick({ param($s, $e) $r = Get-ClickedRowItem $e; if ($r) { Invoke-UiAction 'Widok' { Select-Server $r.Key 'HvHost' } } })
+$ui.gridHealth.Add_MouseDoubleClick({ param($s, $e) $r = Get-ClickedRowItem $e; if ($r) { Invoke-UiAction 'Widok' { Select-Server $r.Key 'Issues' } } })
 $ui.gridVms.Add_MouseDoubleClick({
     param($s, $e)
     $r = Get-ClickedRowItem $e
@@ -10645,10 +11727,11 @@ function Open-GridRow($Grid, $Row) {
     if ($Grid -eq $ui.gridIssues) { if ($Row.ServerKey -and (Get-ServerItem $Row.ServerKey)) { Select-Server $Row.ServerKey $Row.Section } elseif ($Row.PSObject.Properties['_Items'] -and $Row._Count -gt 1) { Show-IssueGroup $Row } }   # jak dwuklik
     elseif ($Grid -eq $ui.gridServers) { Select-Server $Row.Key 'Issues' }
     elseif ($Grid -eq $ui.gridHosts) { Select-Server $Row.Key 'HvHost' }
+    elseif ($Grid -eq $ui.gridHealth) { Select-Server $Row.Key 'Issues' }
     elseif ($Row._ServerKey) { Select-Server $Row._ServerKey 'Issues' } else { Select-Server $Row._HostKey 'HyperV' }
 }
 # wiersz komórki z fokusem (źródło zdarzenia klawisza), a gdy fokus jest na samej tabeli – zaznaczony
-foreach ($g in 'gridIssues', 'gridServers', 'gridHosts', 'gridVms') { $ui[$g].Add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Return' -and [System.Windows.Input.Keyboard]::Modifiers -eq 'None') { $r = Get-ClickedRowItem $e; if (-not $r) { $r = $s.SelectedItem }; if ($r) { $e.Handled = $true; Invoke-UiAction 'Widok' { Open-GridRow $s $r } } } }) }
+foreach ($g in 'gridIssues', 'gridServers', 'gridHosts', 'gridVms', 'gridHealth') { $ui[$g].Add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Return' -and [System.Windows.Input.Keyboard]::Modifiers -eq 'None') { $r = Get-ClickedRowItem $e; if (-not $r) { $r = $s.SelectedItem }; if ($r) { $e.Handled = $true; Invoke-UiAction 'Widok' { Open-GridRow $s $r } } } }) }
 # Menu tabel „Stan serwerów”, hostów i maszyn Hyper-V: akcje serwera jak na liście (maszyna – tylko gdy jest na liście)
 $onGridServerMenu = {
     param($s, $e)
@@ -10668,7 +11751,7 @@ $onGridServerMenu = {
     }
     if (-not $m.Items.Count) { $e.Handled = $true }
 }
-foreach ($g in 'gridServers', 'gridHosts', 'gridVms') { $ui[$g].ContextMenu = New-Object System.Windows.Controls.ContextMenu; $ui[$g].Add_ContextMenuOpening($onGridServerMenu) }
+foreach ($g in 'gridServers', 'gridHosts', 'gridVms', 'gridHealth') { $ui[$g].ContextMenu = New-Object System.Windows.Controls.ContextMenu; $ui[$g].Add_ContextMenuOpening($onGridServerMenu) }
 
 # Dziennik
 $ui.btnLogToggle.Add_Click({ Set-LogVisible (-not $script:UiState.LogVisible) })
@@ -10695,7 +11778,7 @@ $window.Add_PreviewKeyDown({
         if ($key -eq [System.Windows.Input.Key]::F5 -and $mods -eq $none) { if (-not (Get-Operation 'Scan')) { Start-Scan @($script:Servers | ForEach-Object { $_.Name }) }; $e.Handled = $true }
         elseif ($key -eq [System.Windows.Input.Key]::F5 -and $mods -eq $shift) { $n = @(Get-SelectedServerNames); if ($n.Count -and -not (Get-Operation 'Scan')) { Start-Scan $n }; $e.Handled = $true }
         elseif ($key -eq [System.Windows.Input.Key]::F -and $mods -eq $ctrl) {
-            $tb = if ($ui.viewServer.Visibility -eq 'Visible') { $ui.txtGridFilter } elseif ($ui.viewVms.Visibility -eq 'Visible') { $ui.txtVmFilter } else { $ui.txtIssueFilter }
+            $tb = if ($ui.viewServer.Visibility -eq 'Visible') { $ui.txtGridFilter } elseif ($ui.viewVms.Visibility -eq 'Visible') { $ui.txtVmFilter } elseif ($ui.viewHealth.Visibility -eq 'Visible') { $ui.txtHealthFilter } else { $ui.txtIssueFilter }
             [void]$tb.Focus(); $tb.SelectAll(); $e.Handled = $true
         }
         elseif ($key -eq [System.Windows.Input.Key]::L -and $mods -eq ($ctrl -bor $shift)) { $e.Handled = $true; Lock-Program }
@@ -10703,6 +11786,7 @@ $window.Add_PreviewKeyDown({
         elseif ($mods -eq $ctrl -and $key -eq [System.Windows.Input.Key]::D1) { Show-View 'Overview'; $e.Handled = $true }
         elseif ($mods -eq $ctrl -and $key -eq [System.Windows.Input.Key]::D2) { Show-View 'Vms'; $e.Handled = $true }
         elseif ($mods -eq $ctrl -and $key -eq [System.Windows.Input.Key]::D3) { Show-View 'Server'; $e.Handled = $true }
+        elseif ($mods -eq $ctrl -and $key -eq [System.Windows.Input.Key]::D4) { Show-View 'Health'; $e.Handled = $true }
         elseif ($key -eq [System.Windows.Input.Key]::Escape -and $e.OriginalSource -is [System.Windows.Controls.TextBox] -and -not $e.OriginalSource.IsReadOnly) { $e.OriginalSource.Text = ''; $e.Handled = $true }
     } catch { Write-Log "Błąd skrótu klawiszowego: $($_.Exception.Message)" 'ERROR' 'Program' }
 })
@@ -10716,7 +11800,7 @@ $window.Dispatcher.Add_UnhandledException({
 $window.Add_Closing({
     param($s, $e)
     try {
-        if (@($script:Ops | Where-Object { $_.Kind -ne 'Cve' }).Count -and -not $script:UnlockState.Emergency) {   # samo pobieranie CVE – bez pytania
+        if (@($script:Ops | Where-Object { $_.Kind -notin 'Cve', 'Health' }).Count -and -not $script:UnlockState.Emergency) {   # samo pobieranie CVE albo weryfikacja stanu – bez pytania
             # zamknięcie awaryjne z ekranu blokady w trakcie tego pytania też zamyka program
             if (-not (Confirm-Action -Text 'Trwa skan lub wczytywanie wyników. Zamknięcie programu je przerwie. Zamknąć mimo to?' -Title 'Zamknięcie programu' -ConfirmText 'Zamknij' -Danger) -and -not $script:UnlockState.Emergency) { $e.Cancel = $true; return }
         }
@@ -10737,6 +11821,8 @@ $window.Add_Loaded({
         }
         Initialize-AvailabilityStats
         Refresh-ServerList
+        Import-HealthCache   # ostatnie wyniki weryfikacji stanu (Cache\health_last.json)
+        Update-HealthAuto; Set-HealthUi; $script:HealthTimer.Start()
         Update-SettingsButton
         Update-CredLabel
         Set-LogVisible ([bool]$script:UiState.LogVisible)
@@ -10770,6 +11856,7 @@ try {
 finally {
     if ($script:IdleLock.Timer) { $script:IdleLock.Timer.Stop() }
     if ($script:EngineTimer) { $script:EngineTimer.Stop() }
+    if ($script:HealthTimer) { $script:HealthTimer.Stop() }
     # Zadania jeszcze działające: przerwanie i krótka chwila na zakończenie (wątki tła nie blokują zamknięcia procesu)
     $deadline = (Get-Date).AddSeconds(5)
     foreach ($op in @($script:Ops)) { foreach ($it in $op.Items) { if (-not $it.Finished) { try { [void]$it.PS.BeginStop($null, $null) } catch { } } } }
