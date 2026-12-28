@@ -79,6 +79,8 @@ powershell.exe -ExecutionPolicy Bypass -File .\ServerReview.ps1 -ServerListFile 
 
 Plik może być też w formacie CSV, np. z `Get-ADComputer … | Export-Csv` – format opisuje [Pierwsze kroki](#pierwsze-kroki).
 
+**Uprawnienia administratora.** Uruchomiony bez uprawnień administratora program od razu pyta, czy uruchomić go ponownie jako administrator: **Uruchom jako administrator** (Windows poprosi o potwierdzenie UAC, a pierwsza kopia się zamyka) albo **Kontynuuj bez uprawnień**. Gdy UAC zostanie odrzucony, program działa dalej bez uprawnień. Przekazuje też dalej `-ServerListFile`, a skrypt i listę z dysku sieciowego zmapowanego literą uruchamia ze ścieżki UNC (proces po UAC nie widzi dysków zmapowanych w zwykłej sesji). Pytanie wyłączysz w **Ustawienia → Dane, dziennik i blokada**. Skan bez okna (`-Scan`) o nic nie pyta. Konto, którym program łączy się z serwerami, wybierasz osobno przyciskiem konta w nagłówku.
+
 `-ExecutionPolicy Bypass` dotyczy tylko tego jednego uruchomienia. Jeśli zasady wykonywania skryptów na stacji już na to pozwalają (np. `RemoteSigned`), wystarczy odblokować pobrany plik poleceniem `Unblock-File .\ServerReview.ps1` i uruchomić go jak każdy skrypt.
 
 Program działa w jednym egzemplarzu na folder danych. Drugie uruchomienie z tego samego folderu tylko o tym informuje.
@@ -601,6 +603,7 @@ Osiągnięcie limitu pobieranych zdarzeń (także dla zmian kont i grup, instala
 | Ile migawek (skanów) każdego serwera przechowywać (min. 2 – poprzedni skan to podstawa sekcji Zmiany) | 30 |
 | Kompresuj migawki (.json.gz – ok. 10x mniej miejsca) | tak |
 | Przechowuj dziennik operacji i dostępności [dni] | 90 |
+| Uruchomiony bez uprawnień administratora – proponuj ponowne uruchomienie jako administrator (potwierdzenie UAC) | tak |
 | Blokada programu po bezczynności [min] (0 = wyłączona; wymaga PIN-u) | 10 |
 
 **Podatności (CVE)**

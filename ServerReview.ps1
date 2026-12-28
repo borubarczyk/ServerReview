@@ -107,6 +107,7 @@ $Config = [ordered]@{
     RetryFailed            = $true    # po skanie jedna ponowna próba dla serwerów z błędem, który może być chwilowy (restart, WinRM jeszcze nie wstał)
     SnapshotsToKeep        = 30
     CompressSnapshots      = $true    # migawki zapisywane jako .json.gz (ok. 10x mniej miejsca przy dużej liczbie serwerów)
+    AdminPromptOnStart     = $true    # start bez uprawnień administratora: pytanie o ponowne uruchomienie jako administrator (UAC)
     # Diagnostyka niedostępnych serwerów (ze stacji): sprawdzane porty TCP i limit czasu pojedynczej próby
     DiagPorts              = @(5985, 5986, 135, 445, 3389)
     DiagTimeoutMs          = 2000
@@ -4110,6 +4111,7 @@ $script:SettingDefs = @(
     @{ Group = 'Dane, dziennik i blokada'; Key = 'SnapshotsToKeep';   Type = 'int';  Min = 2; Max = 10000; Label = 'Ile migawek (skanów) każdego serwera przechowywać (min. 2 – poprzedni skan to podstawa sekcji Zmiany)' }
     @{ Group = 'Dane, dziennik i blokada'; Key = 'CompressSnapshots'; Type = 'bool';                       Label = 'Kompresuj migawki (.json.gz – ok. 10x mniej miejsca)' }
     @{ Group = 'Dane, dziennik i blokada'; Key = 'LogRetentionDays';  Type = 'int';  Min = 7; Max = 3650;  Label = 'Przechowuj dziennik operacji i dostępności [dni]' }
+    @{ Group = 'Dane, dziennik i blokada'; Key = 'AdminPromptOnStart'; Type = 'bool';                      Label = 'Uruchomiony bez uprawnień administratora – proponuj ponowne uruchomienie jako administrator (potwierdzenie UAC)' }
     @{ Group = 'Dane, dziennik i blokada'; Key = 'LockIdleMinutes';   Type = 'int';  Min = 0; Max = 240;   Label = 'Blokada programu po bezczynności [min] (0 = wyłączona; wymaga PIN-u)' }
     @{ Group = 'Listy'; Key = 'Folders';                Type = 'list';    Label = 'Foldery sprawdzane na serwerach (jeden na linię, zmienne środowiskowe dozwolone)' }
     @{ Group = 'Listy'; Key = 'IgnoredStoppedServices'; Type = 'list';    Label = 'Usługi automatyczne, których zatrzymanie jest OK (jedna na linię, wildcardy *)' }
@@ -10064,6 +10066,73 @@ function Enter-InstanceMutex([string]$Kind) {
     $m.Dispose()
     $null
 }
+function Test-IsAdministrator {
+    # Proces z pełnym tokenem administratora (po UAC); przy błędzie sprawdzenia – bez pytania
+    try { return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+    catch { return $true }
+}
+function Get-UncPath([string]$Path) {
+    # Dysk sieciowy zmapowany w sesji bez uprawnień nie jest widoczny w procesie po UAC (osobny token) – ścieżka UNC
+    if ($Path -match '^([A-Za-z]):\\(.*)$') {
+        $rest = $Matches[2]
+        $dr = Get-PSDrive -Name $Matches[1] -PSProvider FileSystem -ErrorAction SilentlyContinue
+        if ($dr -and "$($dr.DisplayRoot)" -like '\\*') { return ("$($dr.DisplayRoot)".TrimEnd('\') + '\' + $rest) }
+    }
+    $Path
+}
+function Show-StartMessage([string]$Text, [string]$Tone = 'warn') {
+    # Komunikat przed zbudowaniem okna głównego (Show-Message wymaga okna)
+    $body = '<TextBox x:Name="msgText" IsReadOnly="True" TextWrapping="Wrap" BorderThickness="0" Background="Transparent" Padding="0"/>'
+    $w = New-Dialog -Title 'Uprawnienia administratora' -Body $body -Tone $Tone -NoCancel -Width 520
+    $w.FindName('msgText').Text = $Text
+    [void](Invoke-Dialog $w)
+}
+function Start-ElevatedInstance {
+    <#
+        Nowy proces programu jako administrator (okno UAC): ten sam powershell.exe z -File (i -ServerListFile).
+        Blokada jednej kopii jest zwalniana przed startem – nowa kopia musi ją przejąć; przy odrzuconym UAC wraca.
+        Zwraca $true, gdy nowy proces wystartował; $false (z komunikatem), gdy UAC odrzucono albo start się nie udał.
+    #>
+    if (-not $PSCommandPath) { Show-StartMessage 'Nie ustalono pliku programu – uruchom go jako administrator ręcznie (prawy klik → Uruchom jako administrator).'; return $false }
+    $argList = @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Get-UncPath $PSCommandPath)))
+    if ($ServerListFile) {
+        $slf = $ServerListFile; try { $slf = (Resolve-Path -LiteralPath $ServerListFile -ErrorAction Stop).ProviderPath } catch { }
+        $argList += @('-ServerListFile', ('"{0}"' -f (Get-UncPath $slf)))
+    }
+    $sp = @{ FilePath = (Get-Process -Id $PID).Path; ArgumentList = $argList; Verb = 'RunAs'; ErrorAction = 'Stop' }
+    if ($script:InstanceMutex) { try { $script:InstanceMutex.ReleaseMutex() } catch { }; $script:InstanceMutex.Dispose(); $script:InstanceMutex = $null }
+    try {
+        Start-Process @sp | Out-Null
+        Write-Log 'Uruchomiono ponownie jako administrator (UAC) – ta kopia się kończy.' 'INFO' 'Program'
+        return $true
+    }
+    catch {
+        $ex = $_.Exception
+        while ($ex.InnerException) { $ex = $ex.InnerException }
+        $cancelled = ($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1223)
+        $script:InstanceMutex = Enter-InstanceMutex 'Gui'
+        if (-not $script:InstanceMutex) { Show-StartMessage "Program jest już uruchomiony z tym folderem danych:`n$Base`n`nPrzełącz się do otwartego okna."; exit }
+        $text = if ($cancelled) { 'Nie potwierdzono okna UAC – program działa dalej bez uprawnień administratora.' } else { "Nie udało się uruchomić programu jako administrator: $($ex.Message)`r`n`r`nProgram działa dalej bez uprawnień administratora." }
+        Write-Log $text 'WARN' 'Program'
+        Show-StartMessage $text
+        return $false
+    }
+}
+function Confirm-AdministratorStart {
+    <#
+        Start bez uprawnień administratora: informacja i propozycja ponownego uruchomienia jako administrator (UAC).
+        Zwraca $false, gdy wystartowała nowa kopia z uprawnieniami (ta ma się zakończyć); $true – start bez zmian.
+        Pytanie wyłącza ustawienie AdminPromptOnStart (Ustawienia → Dane, dziennik i blokada).
+    #>
+    if (Test-IsAdministrator) { return $true }
+    if (-not $Config.AdminPromptOnStart) { Write-Log 'Program działa bez uprawnień administratora (pytanie wyłączone w ustawieniach).' 'INFO' 'Program'; return $true }
+    $body = '<StackPanel><TextBlock x:Name="admText" TextWrapping="Wrap" Foreground="#C9D0DC" LineHeight="19"/><TextBlock x:Name="admHint" TextWrapping="Wrap" Foreground="#8A93A6" FontSize="12" Margin="0,12,0,0"/></StackPanel>'
+    $w = New-Dialog -Title 'Uprawnienia administratora' -Subtitle 'Program uruchomiono bez uprawnień administratora' -Body $body -Tone 'warn' -Icon 'E7EF' -Width 540 -OkText 'Uruchom jako administrator' -CancelText 'Kontynuuj bez uprawnień'
+    $w.FindName('admText').Text = "Przegląd serwerów najlepiej uruchamiać jako administrator: bez tego część operacji na tym komputerze może kończyć się odmową dostępu (np. zadania Harmonogramu zadań, foldery systemowe).`r`n`r`nUruchomić program ponownie jako administrator? Windows poprosi o potwierdzenie (UAC), a to okno się zamknie."
+    $w.FindName('admHint').Text = 'Konto do skanowania serwerów wybierasz w programie (przycisk konta w nagłówku) – niezależnie od tego pytania. Pytanie wyłączysz w Ustawieniach → Dane, dziennik i blokada.'
+    if (-not (Invoke-Dialog $w)) { Write-Log 'Program działa bez uprawnień administratora (wybrano „Kontynuuj bez uprawnień”).' 'INFO' 'Program'; return $true }
+    return -not (Start-ElevatedInstance)
+}
 function Wait-Operations { while ($script:Ops.Count -or $script:Abandoned.Count -or $script:PendingRetry) { Update-Operations; if (-not $script:Ops.Count -and -not $script:PendingRetry) { break }; Start-Sleep -Milliseconds 300 } }
 # ── Powiadomienia po skanie bez okna: e-mail (SMTP) i webhook ──
 # Stan ostatniego powiadomienia (klucze problemów) w Cache\notify_state.json – „nowe” = nieobecne w poprzednim powiadomieniu
@@ -10188,6 +10257,8 @@ if (-not $script:InstanceMutex) {
     return
 }
 Initialize-Native
+# Bez uprawnień administratora: propozycja ponownego uruchomienia jako administrator (nowa kopia – ta się kończy)
+if (-not (Confirm-AdministratorStart)) { return }
 $window = New-UiElement $script:MainXaml
 $ui = Get-NamedElements $window $script:MainXaml
 $ui.lstServers.ItemsSource = $script:Servers
