@@ -4,6 +4,8 @@ Narzędzie z interfejsem graficznym (WPF) do zbiorczego audytu serwerów Windows
 
 Program jest przygotowany na większe środowiska: kilkaset serwerów, w tym kilkanaście–kilkadziesiąt hostów Hyper-V z maszynami wirtualnymi. Skanuje tylko Windows. Maszyny z Linuksem rozpoznaje na hostach Hyper-V i pomija.
 
+Oprócz pełnego skanu program ma szybką [weryfikację stanu serwerów](#weryfikacja-stanu-serwerów): w kilka sekund na serwer sprawdza, czy działają usługi automatyczne i kluczowe usługi ról, czy w dziennikach z ostatniej godziny i doby nie ma zdarzeń krytycznych albo dużej liczby błędów, jakie jest obciążenie, miejsce na dyskach i stan ról (Hyper-V, klaster, kontroler domeny) – tak, żeby od razu ocenić, czy serwery działają produkcyjnie.
+
 Cały program to jeden plik `ServerReview.ps1`. Nie wymaga instalacji ani dodatkowych modułów, a na serwerach niczego nie instaluje ani nie zmienia.
 
 ## Spis treści
@@ -13,6 +15,7 @@ Cały program to jeden plik `ServerReview.ps1`. Nie wymaga instalacji ani dodatk
 - [Uruchomienie](#uruchomienie)
 - [Pierwsze kroki](#pierwsze-kroki)
 - [Interfejs](#interfejs)
+- [Weryfikacja stanu serwerów](#weryfikacja-stanu-serwerów)
 - [Niedostępne serwery](#niedostępne-serwery)
 - [Hyper-V i klastry](#hyper-v-i-klastry)
 - [Sprzęt i inwentaryzacja](#sprzęt-i-inwentaryzacja)
@@ -139,9 +142,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ServerReview.ps1 -Test
 
 ## Interfejs
 
-Okno ma trzy widoki, przełączane przyciskami na górze albo skrótami **Ctrl+1/2/3**: **Wszystkie serwery**, **Hyper-V** i **Szczegóły serwera**. Na górze są też: pole zakresu zdarzeń, przycisk konta, menu **Raport**, ustawienia (⚙, z licznikiem pomijanych sekcji), kłódka blokady i **Skanuj wszystkie**. Na dole okna jest pasek stanu z postępem operacji (w trakcie skanu także najdłużej skanowany serwer, od 30 s, a po skanie odliczanie do ponownej próby), przyciskiem **Przerwij** i przyciskiem **Dziennik**. Komunikaty o zakończonych operacjach pojawiają się na chwilę w prawym dolnym rogu. Treść okien z komunikatami (np. błąd odpytania AD) można zaznaczyć i skopiować (Ctrl+A, Ctrl+C).
+Okno ma cztery widoki, przełączane przyciskami na górze albo skrótami **Ctrl+1/2/3/4**: **Wszystkie serwery**, **Hyper-V**, **Szczegóły serwera** i **Weryfikacja stanu**. Na górze są też: pole zakresu zdarzeń, przycisk konta, menu **Raport**, ustawienia (⚙, z licznikiem pomijanych sekcji), kłódka blokady i **Skanuj wszystkie**. Na dole okna jest pasek stanu z postępem operacji (w trakcie skanu także najdłużej skanowany serwer, od 30 s, a po skanie odliczanie do ponownej próby), przyciskiem **Przerwij** i przyciskiem **Dziennik**. Komunikaty o zakończonych operacjach pojawiają się na chwilę w prawym dolnym rogu. Treść okien z komunikatami (np. błąd odpytania AD) można zaznaczyć i skopiować (Ctrl+A, Ctrl+C).
 
-Okno mieści się także na mniejszym ekranie (np. laptop 1366 px albo 1920 px przy skalowaniu 150%): skracają się tytuł i opisy przy nagłówkach, a przyciski **Skanuj wszystkie**, **CSV** i **Dodaj do listy** zostają widoczne.
+Okno mieści się także na mniejszym ekranie (np. laptop 1366 px albo 1920 px przy skalowaniu 150%): skracają się tytuł, opisy przy nagłówkach i podpisy przełącznika widoków (np. „Serwery”, „Szczegóły”, „Weryfikacja”), a przyciski **Skanuj wszystkie**, **CSV** i **Dodaj do listy** zostają widoczne.
 
 ### Wszystkie serwery
 
@@ -171,13 +174,17 @@ Zbiorczy widok wszystkich hostów i maszyn wirtualnych z przeskanowanych hostów
 
 Wiersze wymagające uwagi są kolorowane: czerwony oznacza problem krytyczny, żółty ostrzeżenie, a niebieski informację. Wyszarzone są pozycje celowo pomijane (np. maszyny z Linuksem).
 
+### Weryfikacja stanu
+
+Szybkie sprawdzenie, czy serwery działają poprawnie teraz – bez pełnego skanu: tabela z jednym wierszem na serwer, ustalenia i szczegóły zaznaczonego serwera, sprawdzanie automatyczne co N minut, eksport CSV i HTML. Opis: [Weryfikacja stanu serwerów](#weryfikacja-stanu-serwerów).
+
 ### Lista serwerów
 
 - Pole „Szukaj serwera” filtruje listę po nazwie, systemie i hoście Hyper-V. Przyciski nad listą pokazują: wszystkie, z problemami, bez połączenia, hosty Hyper-V, maszyny wirtualne, nieskanowane. Przy aktywnym filtrze licznik pokazuje „X z Y”.
 - Serwer bez połączenia ma pierścień zamiast kropki, a plakietki problemów krytycznych i ostrzeżeń mają ikonę. Długa nazwa skraca się wielokropkiem – pełna nazwa i podpis są w podpowiedzi.
 - W trakcie skanu serwery w toku pokazują „skanowanie… N s”, a serwery czekające w kolejce są szaroniebieskie.
 - Można zaznaczyć wiele serwerów (Ctrl/Shift + klik). **Shift+F5** skanuje zaznaczone, a klawisz **Delete** usuwa je z listy.
-- Prawy klik otwiera menu: skanuj zaznaczone, diagnozuj połączenie, kopiuj nazwy, połączenie RDP, PowerShell (`Enter-PSSession`), Zarządzanie komputerem, Podgląd zdarzeń, Usługi, udział `C$`, przejście do hosta Hyper-V albo do maszyn hosta, usuń z listy.
+- Prawy klik otwiera menu: skanuj zaznaczone, diagnozuj połączenie, sprawdź stan (weryfikacja stanu zaznaczonych serwerów), kopiuj nazwy, połączenie RDP, PowerShell (`Enter-PSSession`), Zarządzanie komputerem, Podgląd zdarzeń, Usługi, udział `C$`, przejście do hosta Hyper-V albo do maszyn hosta, usuń z listy.
 
 ### Sortowanie tabel
 
@@ -196,13 +203,70 @@ Wszystkie tabele można sortować kliknięciem w nagłówek kolumny:
 |---|---|
 | F5 | skanuj wszystkie serwery |
 | Shift+F5 | skanuj zaznaczone serwery |
-| Ctrl+1 / Ctrl+2 / Ctrl+3 | widok: wszystkie serwery / Hyper-V / szczegóły serwera |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 | widok: wszystkie serwery / Hyper-V / szczegóły serwera / weryfikacja stanu |
 | Ctrl+F | przejdź do pola filtra w bieżącym widoku |
-| Enter | otwórz serwer z zaznaczonego wiersza (tabele problemów, „Stan serwerów”, hostów i maszyn Hyper-V) |
+| Enter | otwórz serwer z zaznaczonego wiersza (tabele problemów, „Stan serwerów”, hostów i maszyn Hyper-V, weryfikacji stanu) |
 | Esc | wyczyść pole tekstowe, w którym jest kursor |
 | Ctrl+L | pokaż lub ukryj dziennik operacji |
 | Ctrl+Shift+L | zablokuj program (gdy ustawiono PIN) |
 | Delete | usuń zaznaczone serwery z listy |
+
+## Weryfikacja stanu serwerów
+
+Widok **Weryfikacja stanu** (Ctrl+4) odpowiada na pytanie „czy serwer teraz działa poprawnie produkcyjnie” – jak kafelki Menedżera serwera (usługi, zdarzenia, wydajność), ale dla całej listy naraz i z oceną. To osobne, lekkie sprawdzenie: jedno połączenie WinRM i kilka sekund na serwer (kilkaset serwerów w kilka minut). Nie jest częścią pełnego skanu – ma własną pulę wątków, więc można je uruchomić także w trakcie skanu i nie zabiera mu miejsc w kolejce. Nie zapisuje migawek, nie trafia do dziennika dostępności i nie zmienia wyników ani porównań skanów. Łączy się tym samym kontem, z tymi samymi limitami połączenia, szybkim testem portu 5985 i diagnozą niedostępności co skan; na serwerach tylko odczytuje dane (działa także w PowerShell 4.0, bez treści, które PowerShell uznaje za podejrzane).
+
+### Co jest sprawdzane
+
+- **Usługi:** usługi automatyczne, które nie działają (z kodem wyjścia) – bez usług z listy „Usługi automatyczne, których zatrzymanie jest OK”, bez usług ze startem wyzwalanym zdarzeniem zakończonych kodem 0 albo 1077 i bez usług z opóźnionym startem w pierwszych 10 minutach po uruchomieniu (jak w analizie skanu; przed Windows Server 2016 opóźniony start jest odczytywany z klucza usługi w rejestrze). Osobno **kluczowe usługi ról** wykrytych na serwerze: kontroler domeny (NTDS, Netlogon, Kdc, DFSR albo NtFrs, W32Time, ADWS – NtFrs tylko przy SYSVOL na FRS, czyli gdy usługa NtFrs działa albo nie ma włączonej usługi DFSR; zatrzymana NtFrs po migracji do DFSR nie jest problemem), DNS, IIS (W3SVC; WAS tylko przy W3SVC uruchamianej automatycznie – zwykle startuje jako jej zależność), SQL Server (silnik i SQL Server Agent uruchamiane automatycznie), DHCP, Hyper-V (vmms), klaster (ClusSvc), AD CS (CertSvc), WSUS, bufor wydruku na serwerze z udostępnionymi drukarkami oraz WinRM. Usługa wyłączona (Disabled) nie jest oceniana.
+- **Zdarzenia:** liczba zdarzeń krytycznych, błędów i ostrzeżeń w dziennikach System i Application z ostatniej godziny i doby – jedno zapytanie na dziennik od najnowszych zdarzeń, zakończone na pierwszym starszym niż doba (szybkie także przy powiększonych dziennikach kontrolerów domeny), do 5000 zdarzeń (po osiągnięciu limitu ustalenie podaje, jaki okres obejmują liczniki) – trzy najczęstsze źródła (i źródła zdarzeń krytycznych spoza nich) z przykładową treścią oraz **zdarzenia alarmowe** z doby: dysk (disk 7, 51, 153), NTFS (55, 98, 137), błędy sprzętowe (WHEA-Logger 17, 18, 19, 47), nieoczekiwane wyłączenie (Kernel-Power 41, EventLog 6008), BSOD (BugCheck 1001) i awarie usług (Service Control Manager 7031, 7034). Zdarzenia alarmowe są liczone z całej doby także wtedy, gdy zalew innych zdarzeń wyczerpał limit.
+- **Obciążenie:** CPU (średnia z 3 pomiarów co ok. 1 s), RAM, pamięć wirtualna (commit) i po trzy procesy najbardziej obciążające CPU (w okresie pomiaru) i pamięć (zestaw roboczy).
+- **Dyski:** wolne miejsce na wolumenach lokalnych (litery i punkty montowania) oraz na wolumenach CSV, których właścicielem jest serwer (każdy wolumen CSV jest oceniany raz w klastrze); dyski fizyczne w stanie Warning albo Unhealthy (stan Unknown jest tylko w szczegółach; na węźle S2D – tylko dyski podłączone do tego węzła).
+- **System:** uptime i ostatni start, oczekujący restart (CBS, Windows Update, zmiana nazwy komputera – jak w skanie; oczekujące operacje na plikach `PendingFileRenameOperations` są tylko informacją, bo zostawia je wiele instalatorów), różnica czasu względem stacji, czas odpowiedzi WinRM, fizyczne karty sieciowe poza stanem Up, certyfikaty komputera (`LocalMachine\My` z kluczem prywatnym) wygasające w ciągu 14 dni albo wygasłe w ostatnich 30 dniach – bez tych, które mają już następcę (ten sam podmiot, ważny dłużej).
+- **Role:** Hyper-V (maszyny w stanie krytycznym, wstrzymane, zapisane albo działające bez heartbeatu – Linux bez heartbeatu jest pomijany; maszyny działające i wszystkie, bez replik), klaster (węzły poza Up, wolumeny CSV poza Online, role Failed albo PartialOnline), kontroler domeny (błędy replikacji AD z `Get-ADReplicationFailure`, gdy jest moduł ActiveDirectory, udziały SYSVOL i NETLOGON, `SysvolReady`, błędy w dziennikach Directory Service i DFS Replication z doby), IIS (zatrzymane witryny i pule aplikacji uruchamiane automatycznie).
+
+Sprawdzenie, którego nie udało się wykonać (np. brak modułu FailoverClusters na węźle albo brak dostępu do dziennika), jest ostrzeżeniem z nazwą sprawdzenia – pozostałe wykonują się dalej.
+
+### Status serwera
+
+Status to najpoważniejsze ustalenie, które nie jest wyciszone. Progi podane poniżej to wartości domyślne z [Ustawień](#ustawienia).
+
+**Krytyczny**
+
+- brak połączenia (z przyczyną z [diagnozy niedostępności](#niedostępne-serwery), jak przy skanie) albo sprawdzenie nie zakończyło się w limicie czasu;
+- zatrzymana kluczowa usługa roli (zatrzymany SQL Server Agent, ADWS i WSUS to ostrzeżenie);
+- nieoczekiwane wyłączenie albo BSOD w ciągu doby; zdarzenie krytyczne w ostatniej godzinie;
+- wolumen z mniej niż 10% wolnego miejsca (przy ustawionym progu w GB dla dużych wolumenów – tylko gdy wolnego jest też mniej niż ten próg); dysk fizyczny w stanie Unhealthy;
+- węzeł klastra w stanie Down, wolumen CSV nie Online, rola klastra Failed; maszyna wirtualna w stanie krytycznym albo wstrzymana;
+- błędy replikacji AD; kontroler domeny bez udziału SYSVOL albo NETLOGON (także `SysvolReady` = 0);
+- różnica czasu względem stacji co najmniej 300 s (limit Kerberos; gdy to zegar stacji odbiega od większości serwerów, różnice są liczone względem mediany – jak w skanie).
+
+**Ostrzeżenie**
+
+- usługa automatyczna nie działa (jedno ustalenie na usługę, z kodem wyjścia);
+- co najmniej 10 błędów w ostatniej godzinie, 100 błędów albo 500 ostrzeżeń w ciągu doby (System i Application razem);
+- CPU co najmniej 90%, RAM co najmniej 90% (na hoście Hyper-V zamiast tego mniej niż 8 GB wolnej pamięci), pamięć wirtualna co najmniej 90%;
+- oczekujący restart; certyfikat komputera wygasający w ciągu 14 dni albo wygasły; wolumen z mniej niż 20% wolnego miejsca; dysk fizyczny w stanie Warning;
+- karta sieciowa nie działa, a ma ręcznie ustawiony adres IP albo działała w którymś wcześniejszym sprawdzeniu (rozłączony port, który nigdy nie działał, to tylko informacja);
+- różnica czasu co najmniej 60 s; zdarzenia alarmowe z doby: dysk, NTFS, WHEA, awarie usług;
+- węzeł klastra w stanie innym niż Up i Down (np. Paused), rola klastra PartialOnline, maszyna wirtualna zapisana albo bez heartbeatu, błędy w dziennikach Directory Service albo DFS Replication, zatrzymana witryna lub pula aplikacji IIS;
+- serwer odpowiada, ale skrypt weryfikacji się nie wykonał (np. PowerShell 2.0); nieudane pojedyncze sprawdzenie.
+
+**Informacja** (bez wpływu na status): restart w ciągu ostatniej doby, oczekujące operacje na plikach, osiągnięty limit zdarzeń, rozłączony port sieciowy, który nigdy nie działał.
+
+Ustalenia można **wyciszyć** tak samo jak problemy skanu (prawy klik na ustaleniu → **Wycisz na serwerze …** / **Wycisz na wszystkich serwerach**, reguły w **Ustawienia → Wyciszone problemy…**). Wyciszone ustalenie nie wpływa na status i jest pokazywane wyszarzone na końcu listy. Opisy ustaleń nie zawierają przykładowych treści zdarzeń, nazw procesów ani innych części zmiennych między sprawdzeniami (źródło zdarzenia krytycznego, kierunek różnicy czasu i korekta zegara stacji, stan usługi, karty, puli IIS i dysku, właściciel wolumenu CSV, kod heartbeatu, przyczyny oczekującego restartu) – te są w szczegółach – więc wyciszenie działa także przy kolejnych sprawdzeniach.
+
+### Widok
+
+- **Nagłówek:** czas ostatniego sprawdzenia i następnego automatycznego, przyciski **Sprawdź zaznaczone** (wiersze tabeli, a bez nich serwery zaznaczone na liście po lewej) i **Sprawdź wszystkie** (w trakcie sprawdzania – **Przerwij sprawdzanie**; przerywa też przycisk **Przerwij** na pasku stanu). Przerwane sprawdzenie nie zmienia poprzedniego wyniku serwera.
+- **Kafelki:** sprawdzone, OK, ostrzeżenie, krytyczny, nie sprawdzono.
+- **Pasek tabeli:** filtr **Wszystkie / Tylko problemy**, pole **Auto co … min** (sprawdzanie wszystkich serwerów co podaną liczbę minut od końca poprzedniego sprawdzenia – pierwsze po tym czasie od uruchomienia programu albo włączenia; tura jest pomijana, gdy sprawdzenie już trwa), filtr tekstowy (Ctrl+F), **CSV** i **HTML**.
+- **Tabela:** jeden wiersz na każdy serwer z listy – serwer jeszcze niesprawdzany ma status „Nie sprawdzono”, maszyna z Linuksem „Pominięty”. Kolumny: Status (kolor i ikona), Serwer, WinRM [ms] (zestawienie sesji i przesył, bez czasu samego sprawdzenia), Uptime [dni], Usługi auto (liczba niedziałających), Kluczowe usługi (np. `NTDS, Netlogon, Kdc, DFSR, W32Time, ADWS, DNS: OK` albo `Nie działa: DNS`), Zdarzenia 1 h i 24 h (krytyczne/błędy/ostrzeżenia; `+` – osiągnięty limit), CPU [%], RAM [%], Min. wolne [%], Restart, Uwagi (najpoważniejsze ustalenie), Sprawdzono. Sortowanie jak w pozostałych tabelach (domyślnie od krytycznych), zaznaczenie i przewinięcie zostają przy odświeżaniu.
+- **Pod tabelą:** ustalenia zaznaczonego serwera (poziom, obszar, opis; prawy klik – wycisz, kopiuj) i szczegóły do skopiowania: system, obciążenie z pomiarami, usługi automatyczne niedziałające (z nazwami wyświetlanymi i kodami wyjścia), kluczowe usługi, liczniki i najczęstsze zdarzenia z przykładową treścią, zdarzenia alarmowe, procesy, wolumeny, dyski fizyczne, karty sieciowe, certyfikaty, maszyny wirtualne, klaster, kontroler domeny, IIS i nieudane sprawdzenia.
+- **Dwuklik albo Enter** otwiera szczegóły serwera (pełny skan), a prawy klik daje menu serwera jak na liście serwerów (także **Sprawdź stan**).
+
+**Eksport.** **CSV** zapisuje widoczne wiersze tabeli (separator `;`, UTF-8 z BOM, ochrona przed formułami). **HTML** tworzy w folderze `Reports` raport `Weryfikacja_stanu_RRRRMMDD_GGMM.html` z widocznymi serwerami: kafelki, tabela stanu i dla każdego serwera ustalenia oraz szczegóły (problemy rozwinięte); treść z serwerów jest kodowana. Ostatni wynik każdego serwera zapisuje się w `Cache\health_last.json`, więc po ponownym uruchomieniu programu widać ostatnie sprawdzenie (z datą). Sprawdzenie automatyczne zapisuje w dzienniku operacji tylko zmiany statusu i podsumowanie, a komunikat w rogu okna pokazuje tylko wtedy, gdy któryś serwer przeszedł w stan krytyczny.
+
+**Ochrona konta.** Jak przy skanie: z hasłem niesprawdzonym w domenie weryfikacja zaczyna od 2 serwerów naraz (pełna równoległość po pierwszym serwerze, który przyjmie poświadczenia), a trzy odmowy logowania z rzędu bez żadnego sukcesu przerywają sprawdzanie. Po takim przerwaniu (także skanu) sprawdzanie automatyczne jest wstrzymane – bez kolejnych nieudanych logowań i kolejnych okien – do zmiany konta lub hasła (przycisk konta) albo do sprawdzenia, w którym serwer przyjmie poświadczenia; nagłówek widoku pokazuje wstrzymanie. Okno z ostrzeżeniem pojawia się tylko po sprawdzeniu uruchomionym ręcznie, po turze automatycznej – komunikat w rogu okna, pasek stanu i wpis w dzienniku.
 
 ## Niedostępne serwery
 
@@ -587,6 +651,19 @@ Osiągnięcie limitu pobieranych zdarzeń (także dla zmian kont i grup, instala
 | Host: ostrzeżenie, gdy wolnej pamięci zostaje mniej niż [GB] (zamiast progu RAM %) | 8 |
 | Maszyna wyłączona dłużej niż [dni] = prawdopodobnie wycofana (informacja zamiast ostrzeżenia) | 30 |
 
+**Weryfikacja stanu** (RAM, pamięć wirtualna, progi dysku, różnica czasu i wolna pamięć hosta Hyper-V – z grup powyżej, lista pomijanych usług – z grupy Listy)
+
+| Ustawienie | Domyślnie |
+|---|---|
+| Błędy (System + Application) w ostatniej godzinie – ostrzeżenie od [liczba] | 10 |
+| Błędy w ostatnich 24 h – ostrzeżenie od [liczba] | 100 |
+| Ostrzeżenia w ostatnich 24 h – ostrzeżenie od [liczba] | 500 |
+| CPU (średnia z 3 pomiarów) – ostrzeżenie od [%] | 90 |
+| Certyfikaty komputera – ostrzeżenie na [dni] przed wygaśnięciem | 14 |
+| Limit odczytywanych zdarzeń z 24 h (osobno System i Application) | 5000 |
+| Limit czasu sprawdzenia jednego serwera [s] (co najmniej limit połączenia WinRM + 30 s) | 60 |
+| Sprawdzaj wszystkie serwery automatycznie co [min] (0 = wyłączone; także pole „Auto co” w widoku) | 0 |
+
 **Diagnostyka i Active Directory**
 
 | Ustawienie | Domyślnie |
@@ -658,10 +735,12 @@ Snapshots\RRRRMMDD_GGMMSS\<serwer>.offline.json   nieudana próba: błąd i wyni
 Reports\Przeglad_serwerow_RRRRMMDD_GGMM.html      raporty HTML
 Reports\Infrastruktura_HyperV_RRRRMMDD_GGMM.html  raport infrastruktury Hyper-V (role i zasoby)
 Reports\Inwentaryzacja_sprzetu_RRRRMMDD_GGMM.csv  inwentaryzacja sprzętu (domyślny folder zapisu)
+Reports\Weryfikacja_stanu_RRRRMMDD_GGMM.html      raport HTML weryfikacji stanu
 Logs\ServerReview_RRRRMMDD.log                    dziennik operacji
 Logs\Availability_RRRRMM.csv                      dziennik dostępności
 Cache\cve_*.json.gz                               dane CVE pobrane przez stację (Microsoft, CISA KEV)
 Cache\notify_state.json                           problemy z ostatniego powiadomienia (e-mail, webhook)
+Cache\health_last.json                            ostatni wynik weryfikacji stanu każdego serwera
 ```
 
 Jeśli skrypt uruchomiono bez pliku (np. wklejony do konsoli), zamiast folderu skryptu używany jest `%USERPROFILE%\Documents\ServerReview`. Jeśli folder skryptu jest tylko do odczytu (np. udział sieciowy), dane trafiają do `%LOCALAPPDATA%\ServerReview`, a lista serwerów i ustawienia są tam kopiowane przy pierwszym uruchomieniu.
@@ -680,6 +759,7 @@ Program jest przygotowany na kilkaset serwerów i kilkadziesiąt hostów Hyper-V
 - hosty Hyper-V i serwery, które ostatnio skanowały się najdłużej, idą na początek kolejki, żeby nie wydłużać końcówki skanu;
 - odbiór wyników, zapis migawek, parsowanie i diagnoza niedostępności odbywają się w tle; okno odświeża się co ok. 1,5 s (przy dużej flocie rzadziej – odstęp rośnie z kosztem odświeżenia) i pozostaje responsywne;
 - diagnoza połączenia na żądanie i pobieranie danych CVE mają osobną, małą pulę wątków (do 8), więc nie czekają w kolejce za trwającym skanem;
+- weryfikacja stanu ma własną pulę wątków (tyle, ile skan równolegle, najwyżej 50) i kilka sekund na serwer – kilkaset serwerów sprawdza w kilka minut, także w trakcie skanu;
 - kolektor czyta zdarzenia bez formatowania treści każdego rekordu i ogranicza liczbę zapytań o usługi, porty nasłuchujące i adresację kart sieciowych;
 - pliki w sprawdzanych folderach są liczone strumieniowo, więc limit 20 000 plików chroni pamięć także przy płaskim katalogu z milionem plików (podsumowanie informuje o niepoliczonych podfolderach głębszych niż 3 poziomy); przy ponad 20 000 włączonych reguł przychodzących zapory (rozrost reguł na hostach RDS) sekcja Ekspozycja jest pomijana z komunikatem, zamiast przekraczać limit czasu skanu;
 - migawki są kompresowane (ok. 10 razy mniej miejsca), a w pamięci trzymane są tylko dane potrzebne do list i raportu podsumowującego – pełne dane serwera wczytują się z dysku przy otwarciu jego szczegółów;
@@ -718,9 +798,9 @@ Przy ok. 400 serwerach rozsądne wartości to 25–50 równoległych skanów i l
 
 ### Czy program coś zmienia na serwerach?
 
-Nie, tylko odczytuje dane. Jedyne zapisy to pliki tymczasowe w folderze `%TEMP%` serwera, usuwane zaraz po odczytaniu: wynik `auditpol /backup` oraz – tylko na kontrolerach domeny – wynik `secedit /export` z obowiązującymi zasadami haseł. Kontrole Active Directory tylko czytają katalog i nie odczytują haseł ani atrybutów poufnych (LAPS, BitLocker).
+Nie, tylko odczytuje dane (weryfikacja stanu niczego na serwerach nie zapisuje). Jedyne zapisy to pliki tymczasowe w folderze `%TEMP%` serwera, usuwane zaraz po odczytaniu: wynik `auditpol /backup` oraz – tylko na kontrolerach domeny – wynik `secedit /export` z obowiązującymi zasadami haseł. Kontrole Active Directory tylko czytają katalog i nie odczytują haseł ani atrybutów poufnych (LAPS, BitLocker).
 
-Kolektor nie zawiera treści, które PowerShell uznaje za podejrzane, więc skan nie zostawia na serwerach ostrzeżeń 4104 ani alarmów SIEM.
+Kolektor i skrypt weryfikacji stanu nie zawierają treści, które PowerShell uznaje za podejrzane, więc skan i weryfikacja nie zostawiają na serwerach ostrzeżeń 4104 ani alarmów SIEM.
 
 ## Licencja
 
