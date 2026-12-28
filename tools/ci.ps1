@@ -105,7 +105,10 @@ switch ($Step) {
         $hjson = @($hout | Where-Object { $_ -is [string] -and $_.StartsWith('{') })
         if ($hjson.Count -ne 1) { Fail "Weryfikacja stanu: oczekiwano jednego JSON, jest $($hjson.Count)"; $hout | Select-Object -First 20 | ForEach-Object { "$_" }; exit 1 }
         if (-not @($hout | Where-Object { $_ -is [string] -and $_.StartsWith('@@SRTIME@@') }).Count) { Fail 'Weryfikacja stanu: brak znacznika czasu @@SRTIME@@'; exit 1 }
-        foreach ($o in @($hout | Where-Object { -not ($_ -is [string] -and ($_.StartsWith('{') -or $_.StartsWith('@@SRTIME@@'))) })) { Write-Output "::warning::Weryfikacja stanu – wyjście poza wynikiem: $o" }
+        # błąd wypisany poza sprawdzeniami (strumień błędów, 2>&1): na stacji to '@@SRERR@@', czyli ostrzeżenie „Nie udało się sprawdzić” na każdym serwerze – krok nie przechodzi
+        $herr = @($hout | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+        foreach ($o in $herr) { $ln = $o.InvocationInfo.ScriptLineNumber; Fail "Weryfikacja stanu – błąd poza sprawdzeniami (na stacji: ostrzeżenie na każdym serwerze): $o" $(if ($ln -and -not $o.InvocationInfo.ScriptName) { $ha.Extent.StartLineNumber + $ln - 1 } else { 0 }) }
+        foreach ($o in @($hout | Where-Object { -not ($_ -is [System.Management.Automation.ErrorRecord]) -and -not ($_ -is [string] -and ($_.StartsWith('{') -or $_.StartsWith('@@SRTIME@@'))) })) { Write-Output "::warning::Weryfikacja stanu – wyjście poza wynikiem: $o" }
         $hd = $hjson[0] | ConvertFrom-Json
         $j = { param($a) (@($a | Where-Object { $_ }) -join ', ') }
         "Weryfikacja stanu: $($hd.DurationSec) s, JSON $([math]::Round($hjson[0].Length / 1KB, 1)) KB; $($hd.OS) $($hd.Build); uptime $($hd.UptimeHours) h; CPU $($hd.CpuPct)% ($(& $j $hd.CpuSamples)); RAM $($hd.RamPct)%, commit $($hd.CommitPct)%"
@@ -117,6 +120,6 @@ switch ($Step) {
         "  certyfikaty wygasające: $(@($hd.Certs | Where-Object { $_ }).Count); procesy CPU: $(& $j @($hd.TopCpu | ForEach-Object { "$($_.Name) $($_.Cpu)%" })); pamięć: $(& $j @($hd.TopMem | ForEach-Object { "$($_.Name) $($_.MB) MB" }))"
         if ([double]$hd.DurationSec -gt 30) { Write-Output "::warning::Weryfikacja stanu trwała $($hd.DurationSec) s (cel: kilka sekund)" }
         foreach ($e in @($hd.Errors | Where-Object { $_ })) { Fail "Weryfikacja stanu – sprawdzenie nie wykonane: $e" }
-        if (@($hd.Errors | Where-Object { $_ }).Count) { exit 1 }
+        if (@($hd.Errors | Where-Object { $_ }).Count -or $herr.Count) { exit 1 }
     }
 }
