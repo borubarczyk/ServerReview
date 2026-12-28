@@ -81,6 +81,9 @@ switch ($Step) {
         foreach ($e in @($d.Errors)) { Write-Output "::warning::Sprawdzenie nie wykonane: $e" }
         $s = $d.System
         "System: $($s.OS) $($s.Build); aktywacja: $($s.LicenseStatus) ($($s.LicenseChannel)), pozostało dni: $($s.LicenseGraceDays)"
+        # zestawienie infrastruktury (raport Hyper-V): role i funkcje (nazwy techniczne) oraz aplikacje serwerowe rozpoznane po usługach
+        "Role (RoleKeys): $(@($s.RoleKeys) -join ', ')"
+        "Aplikacje (AppServices): $(@($s.AppServices) -join ', ')"
         foreach ($k in 'Disks', 'Backup', 'AppRoles') { "${k}: $(@($d.$k | Where-Object { $_ }).Count) wierszy" }
         # Sprzęt i konfiguracja: wiersze w grupach i podsumowania – rzeczywiste dane maszyny runnera (maszyna wirtualna)
         $hw = @($d.Hardware | Where-Object { $_ })
